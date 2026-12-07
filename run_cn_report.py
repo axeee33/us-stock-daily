@@ -79,32 +79,36 @@ def fmt_cn_pct(val: Optional[float]) -> str:
     return f"{icon} {sign}{v:.2f}%"
 
 
-def fetch_extra_cn_indices() -> List[Dict[str, Any]]:
-    """通过腾讯行情接口补充科创50、中证1000等宽基指数（海内外均极速直连）"""
-    extra_codes = [
+def fetch_all_cn_indices_tencent() -> List[Dict[str, Any]]:
+    """通过腾讯行情接口一次性拉取 7 大核心宽基指数（含精确成交额，海内外极速直连不封IP）"""
+    codes = [
+        ("sh000001", "上证指数"),
+        ("sz399001", "深证成指"),
+        ("sz399006", "创业板指"),
         ("sh000688", "科创50"),
+        ("sh000300", "沪深300"),
+        ("sh000016", "上证50"),
         ("sh000852", "中证1000"),
     ]
     out: List[Dict[str, Any]] = []
     try:
-        q_str = ",".join(c for c, _ in extra_codes)
+        q_str = ",".join(c for c, _ in codes)
         r = requests.get(f"http://qt.gtimg.cn/q={q_str}", timeout=10)
         text = r.content.decode("gbk", errors="ignore")
-        for code, default_name in extra_codes:
+        for code, default_name in codes:
             m = re.search(rf'v_{code}="([^"]+)"', text)
             if not m:
                 continue
             parts = m.group(1).split("~")
             if len(parts) > 37:
-                current = float(parts[3] or 0)
-                prev_close = float(parts[4] or 0)
-                open_p = float(parts[5] or 0)
-                high = float(parts[33] or 0)
-                low = float(parts[34] or 0)
-                chg_pct = float(parts[32] or 0)
-                # 腾讯指数第37位为成交额(万元) -> 转为元
+                current = round(float(parts[3] or 0), 2)
+                prev_close = round(float(parts[4] or 0), 2)
+                open_p = round(float(parts[5] or 0), 2)
+                high = round(float(parts[33] or 0), 2)
+                low = round(float(parts[34] or 0), 2)
+                chg_pct = round(float(parts[32] or 0), 2)
                 amt_wan = float(parts[37] or 0)
-                amp = float(parts[43] or 0) if len(parts) > 43 and parts[43] else (
+                amp = round(float(parts[43] or 0), 2) if len(parts) > 43 and parts[43] else (
                     round((high - low) / prev_close * 100, 2) if prev_close else 0.0
                 )
                 out.append(
@@ -122,7 +126,7 @@ def fetch_extra_cn_indices() -> List[Dict[str, Any]]:
                     }
                 )
     except Exception as exc:
-        logger.warning("Extra CN indices fetch warning: %s", exc)
+        logger.warning("Tencent CN indices fetch warning: %s", exc)
     return out
 
 
@@ -254,7 +258,29 @@ def fetch_rich_concept_boards(top_n: int = 10, bot_n: int = 6) -> Tuple[List[Dic
 
 
 def fetch_top_turnover_stocks(top_n: int = 12) -> List[Dict[str, Any]]:
-    """获取今日两市成交额 Top N 主力主战场个股"""
+    """获取今日两市成交额 Top N 主力主战场个股（优先新浪直连API兼容海外云端，兜底efinance）"""
+    try:
+        url = f"https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num={top_n}&sort=amount&asc=0&node=hs_a&symbol=&_s_r_a=init"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                rows: List[Dict[str, Any]] = []
+                for item in data[:top_n]:
+                    rows.append(
+                        {
+                            "code": str(item.get("code", "")),
+                            "name": str(item.get("name", "")),
+                            "price": round(float(item.get("trade", 0)), 2),
+                            "change_pct": round(float(item.get("changepercent", 0)), 2),
+                            "amount_yi": round(float(item.get("amount", 0)) / 1e8, 2),
+                            "turnover": round(float(item.get("turnoverratio", 0)), 2),
+                        }
+                    )
+                return rows
+    except Exception as exc:
+        logger.warning("Sina top turnover stocks failed (%s), trying efinance...", exc)
+
     try:
         import efinance as ef
         df = ef.stock.get_realtime_quotes()
@@ -264,19 +290,17 @@ def fetch_top_turnover_stocks(top_n: int = 12) -> List[Dict[str, Any]]:
             df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
             df = df.dropna(subset=["成交额", "涨跌幅"])
             top = df.nlargest(top_n, "成交额")
-            rows: List[Dict[str, Any]] = []
-            for _, r in top.iterrows():
-                rows.append(
-                    {
-                        "code": str(r.get("股票代码", "")),
-                        "name": str(r.get("股票名称", "")),
-                        "price": r.get("最新价", "—"),
-                        "change_pct": float(r["涨跌幅"]),
-                        "amount_yi": round(float(r["成交额"]) / 1e8, 2),
-                        "turnover": r.get("换手率", "—"),
-                    }
-                )
-            return rows
+            return [
+                {
+                    "code": str(r.get("股票代码", "")),
+                    "name": str(r.get("股票名称", "")),
+                    "price": r.get("最新价", "—"),
+                    "change_pct": float(r["涨跌幅"]),
+                    "amount_yi": round(float(r["成交额"]) / 1e8, 2),
+                    "turnover": r.get("换手率", "—"),
+                }
+                for _, r in top.iterrows()
+            ]
     except Exception as exc:
         logger.warning("Top turnover stocks fetch failed: %s", exc)
     return []
@@ -338,14 +362,22 @@ def fetch_cn_flash_news(today_str: str) -> List[str]:
 def build_cn_data_markdown(today_str: str) -> Tuple[str, str]:
     dm = DataFetcherManager()
     logger.info("Fetching A-share main indices...")
-    indices = dm.get_main_indices(region="cn") or []
-    existing_codes = {i.get("code") for i in indices}
-    for ex in fetch_extra_cn_indices():
-        if ex["code"] not in existing_codes:
-            indices.append(ex)
+    indices = fetch_all_cn_indices_tencent()
+    if not indices:
+        indices = dm.get_main_indices(region="cn") or []
 
     logger.info("Fetching A-share market breadth & total turnover...")
     stats = dm.get_market_stats(purpose="market_review:cn") or {}
+    # 若海外节点拉不到涨跌家数，仍可从上证+深证指数精确合成沪深两市总成交额
+    sh_sz_amt_yi = sum(
+        (i.get("amount", 0.0) / 1e8)
+        for i in indices
+        if i.get("code") in ("sh000001", "sz399001")
+    )
+    if not stats and sh_sz_amt_yi > 0:
+        stats = {"total_amount": round(sh_sz_amt_yi, 1), "breadth_partial": True}
+    elif stats and not stats.get("total_amount") and sh_sz_amt_yi > 0:
+        stats["total_amount"] = round(sh_sz_amt_yi, 1)
 
     logger.info("Fetching industry board rankings & leaders...")
     ind_top, ind_bot = fetch_rich_industry_boards(top_n=10, bot_n=8)
@@ -378,14 +410,17 @@ def build_cn_data_markdown(today_str: str) -> Tuple[str, str]:
     lines.append("## 二、 全市场成交与情绪宽度统计")
     if stats:
         tot_amt = stats.get("total_amount", 0.0)
-        up_c = stats.get("up_count", 0)
-        dn_c = stats.get("down_count", 0)
-        fl_c = stats.get("flat_count", 0)
-        lu_c = stats.get("limit_up_count", 0)
-        ld_c = stats.get("limit_down_count", 0)
-        lines.append("| 两市总成交额 | 上涨家数 | 下跌家数 | 平盘家数 | 涨停家数 | 跌停家数 |")
-        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
-        lines.append(f"| **{tot_amt:,.1f} 亿元** | 🔴 **{up_c}** | 🟢 **{dn_c}** | {fl_c} | 🔥 **{lu_c}** | ❄️ **{ld_c}** |")
+        if stats.get("breadth_partial"):
+            lines.append(f"- **沪深两市合计成交额**：**{tot_amt:,.1f} 亿元**")
+        else:
+            up_c = stats.get("up_count", 0)
+            dn_c = stats.get("down_count", 0)
+            fl_c = stats.get("flat_count", 0)
+            lu_c = stats.get("limit_up_count", 0)
+            ld_c = stats.get("limit_down_count", 0)
+            lines.append("| 两市总成交额 | 上涨家数 | 下跌家数 | 平盘家数 | 涨停家数 | 跌停家数 |")
+            lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
+            lines.append(f"| **{tot_amt:,.1f} 亿元** | 🔴 **{up_c}** | 🟢 **{dn_c}** | {fl_c} | 🔥 **{lu_c}** | ❄️ **{ld_c}** |")
     else:
         lines.append("> 暂未获取到全市场涨跌家数统计")
     lines.append("")
