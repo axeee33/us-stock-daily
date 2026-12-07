@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 美股专属双版本日报生成器（盘前日报 & 收盘日报）
-- 盘前日报 (premarket): 美股开盘前 1 小时 (08:30 ET) 运行，聚焦隔夜/盘前行情、期货跨资产、SOXX 权重股盘前共振与盘前新闻。
-- 收盘日报 (postmarket): 美股收盘后 2 小时 (18:00 ET) 运行，聚焦当日盘中全场表现 + 16:00-18:00 盘后异动、权重股贡献度与盘中/盘后新闻。
+- 盘前日报 (premarket): 美股开盘前 1 小时 (08:30 ET) 运行，聚焦隔夜/盘前行情、全市场板块异动资金风向、SOXX 权重股盘前共振与盘前新闻。
+- 收盘日报 (postmarket): 美股收盘后 2 小时 (18:00 ET) 运行，聚焦当日盘中全场表现 + 16:00-18:00 盘后异动、全市场板块资金流入雷达、权重股贡献度与盘中/盘后新闻。
 """
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 # 1. 宏观与跨资产风向标
 MACRO_TICKERS: List[Tuple[str, str]] = [
+    ("SPY", "标普500 ETF(基准)"),
     ("NQ=F", "纳指100期货"),
     ("ES=F", "标普500期货"),
     ("GC=F", "COMEX黄金期货"),
@@ -65,7 +66,32 @@ CORE_TICKERS: List[Tuple[str, str, str]] = [
     ("GDXD", "MicroSectors 3倍做空金矿ETN", "金矿3X空"),
 ]
 
-# 3. SOXX 前十大核心权重股（合计占比约 61%）+ 关键晶圆/设备风向标
+# 3. 美股全市场 11 大 GICS 行业 ETF + 8 大高敏新兴赛道/风格 ETF（捕捉新板块资金异动！）
+US_SECTOR_ETFS: List[Tuple[str, str, str, str]] = [
+    # 标普 11 大一级行业
+    ("XLK", "科技板块", "GICS一级行业", "technology stocks XLK"),
+    ("XLF", "金融银行", "GICS一级行业", "financial bank stocks XLF"),
+    ("XLV", "医疗保健", "GICS一级行业", "healthcare stocks XLV"),
+    ("XLE", "传统能源/油气", "GICS一级行业", "energy oil gas stocks XLE"),
+    ("XLI", "工业制造/基建", "GICS一级行业", "industrial stocks XLI"),
+    ("XLY", "可选消费", "GICS一级行业", "consumer discretionary stocks XLY"),
+    ("XLP", "必选消费(防御)", "GICS一级行业", "consumer staples stocks XLP"),
+    ("XLU", "公用事业/AI电力", "GICS一级行业", "utilities power grid stocks XLU"),
+    ("XLB", "原材料/化工矿业", "GICS一级行业", "materials stocks XLB"),
+    ("XLRE", "房地产/REITs", "GICS一级行业", "real estate REIT stocks XLRE"),
+    ("XLC", "通信与互联网传媒", "GICS一级行业", "communication services stocks XLC"),
+    # 新兴高弹性赛道与大小盘轮动
+    ("IGV", "AI软件与SaaS", "新兴主题赛道", "software SaaS stocks IGV"),
+    ("XBI", "生物科技/创新药", "新兴主题赛道", "biotech stocks XBI"),
+    ("URA", "核电与铀矿", "新兴主题赛道", "nuclear uranium stocks URA"),
+    ("ITA", "军工与商业航天", "新兴主题赛道", "aerospace defense stocks ITA"),
+    ("IBIT", "比特币/加密资产", "新兴主题赛道", "bitcoin ETF crypto stocks IBIT"),
+    ("KWEB", "中概互联网", "新兴主题赛道", "China internet stocks KWEB"),
+    ("IWM", "罗素2000中小盘", "大小盘风格", "Russell 2000 small cap stocks IWM"),
+    ("TLT", "20年+长端美债", "跨资产避险", "Treasury bonds TLT"),
+]
+
+# 4. SOXX 前十大核心权重股（合计占比约 61%）+ 关键晶圆/设备风向标
 SOXX_WEIGHT_TICKERS: List[Tuple[str, str, float]] = [
     ("AMD", "超威半导体", 9.3),
     ("AVGO", "博通", 8.5),
@@ -81,7 +107,7 @@ SOXX_WEIGHT_TICKERS: List[Tuple[str, str, float]] = [
     ("AMAT", "应用材料(设备龙头)", 3.8),
 ]
 
-# 4. 金矿底层核心龙头（驱动 GDX / GDXU / GDXD）
+# 5. 金矿底层核心龙头（驱动 GDX / GDXU / GDXD）
 GOLD_MINER_WEIGHTS: List[Tuple[str, str]] = [
     ("NEM", "纽蒙特矿业(GDX第一权重)"),
     ("AEM", "伊格尔矿业(GDX第二权重)"),
@@ -113,8 +139,8 @@ def compute_rsi(series: pd.Series, period: int = 14) -> Optional[float]:
     return round(float(val), 1) if pd.notna(val) else None
 
 
-def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
-    """拉取日线技术指标 + 5分钟级盘前/盘中/盘后分时精确切分"""
+def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) -> Dict[str, Any]:
+    """拉取日线技术指标（含近5日动量）+ 5分钟级盘前/盘中/盘后分时精确切分"""
     out: Dict[str, Any] = {"symbol": symbol, "ok": False}
     try:
         ticker = yf.Ticker(symbol)
@@ -147,7 +173,13 @@ def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
         amplitude_pct = round(((reg_high - reg_low) / prev_close) * 100.0, 2) if prev_close else 0.0
         vol_ratio = round(reg_vol / avg_vol20, 2) if avg_vol20 > 0 else None
 
-        # 近10日高低点作为短线关键支撑/阻力参考
+        # 近 5 个交易日累计涨跌幅（识别连续资金流入趋势）
+        chg_5d_pct: Optional[float] = None
+        if len(closes) >= 6:
+            base_5d = float(closes.iloc[-6])
+            if base_5d > 0:
+                chg_5d_pct = round(((reg_close - base_5d) / base_5d) * 100.0, 2)
+
         recent10_high = round(float(hist_d["High"].tail(10).max()), 2)
         recent10_low = round(float(hist_d["Low"].tail(10).min()), 2)
 
@@ -161,6 +193,7 @@ def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
                 "reg_low": round(reg_low, 2),
                 "reg_close": round(reg_close, 2),
                 "reg_chg_pct": reg_chg_pct,
+                "chg_5d_pct": chg_5d_pct,
                 "amplitude_pct": amplitude_pct,
                 "reg_vol": reg_vol,
                 "vol_ratio": vol_ratio,
@@ -173,7 +206,6 @@ def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
             }
         )
 
-        # 拉取包含盘前盘后的 5 分钟 K 线 (prepost=True)
         hist_5m = ticker.history(period="5d", interval="5m", prepost=True, auto_adjust=False)
         if hist_5m is not None and not hist_5m.empty:
             idx_ny = hist_5m.index.tz_convert(NY_TZ)
@@ -182,14 +214,10 @@ def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
             latest_session_date = hist_5m.index[-1].date()
             day_bars = hist_5m[hist_5m.index.date == latest_session_date]
 
-            # 盘前时段: 04:00 <= time < 09:30 ET
             pre_bars = day_bars[(day_bars.index.time >= dt.time(4, 0)) & (day_bars.index.time < dt.time(9, 30))]
-            # 常规盘中: 09:30 <= time < 16:00 ET
             intra_bars = day_bars[(day_bars.index.time >= dt.time(9, 30)) & (day_bars.index.time < dt.time(16, 0))]
-            # 盘后时段: 16:00 <= time <= 20:00 ET
             post_bars = day_bars[day_bars.index.time >= dt.time(16, 0)]
 
-            # 基准昨收：若盘前运行且日线尚未生成今日bar，则 reg_close 即昨收；若已生成今日bar则用 prev_close
             ref_prev_close = reg_close if (edition == "premarket" and last_bar_date < latest_session_date) else prev_close
 
             if not pre_bars.empty:
@@ -229,28 +257,24 @@ def fetch_symbol_snapshot(symbol: str, edition: str) -> Dict[str, Any]:
                     }
                 )
 
-        # 采集个股 Yahoo Finance 最新新闻
-        raw_news = ticker.news or []
         parsed_news: List[Dict[str, str]] = []
-        for item in raw_news[:5]:
-            content = item.get("content") if isinstance(item, dict) else None
-            if isinstance(content, dict):
-                title = (content.get("title") or "").strip()
-                pub = (content.get("pubDate") or content.get("displayTime") or "").strip()
-                summary = (content.get("summary") or "").strip()
-                provider = ""
-                if isinstance(content.get("provider"), dict):
-                    provider = content["provider"].get("displayName", "")
-                if title:
-                    parsed_news.append(
-                        {
-                            "symbol": symbol,
-                            "title": title,
-                            "pub_time": pub[:16].replace("T", " "),
-                            "provider": provider,
-                            "summary": summary[:180],
-                        }
-                    )
+        if fetch_news:
+            raw_news = ticker.news or []
+            for item in raw_news[:4]:
+                content = item.get("content") if isinstance(item, dict) else None
+                if isinstance(content, dict):
+                    title = (content.get("title") or "").strip()
+                    pub = (content.get("pubDate") or content.get("displayTime") or "").strip()
+                    summary = (content.get("summary") or "").strip()
+                    if title:
+                        parsed_news.append(
+                            {
+                                "symbol": symbol,
+                                "title": title,
+                                "pub_time": pub[:16].replace("T", " "),
+                                "summary": summary[:160],
+                            }
+                        )
         out["news"] = parsed_news
     except Exception as exc:
         logger.warning("Failed fetching snapshot for %s: %s", symbol, exc)
@@ -288,19 +312,91 @@ def fmt_pct(val: Optional[float]) -> str:
     return f"{icon} {sign}{val:.2f}%"
 
 
+def classify_sector_flow_signal(
+    active_chg: Optional[float],
+    spy_chg: Optional[float],
+    vol_ratio: Optional[float],
+    chg_5d: Optional[float],
+) -> str:
+    if active_chg is None:
+        return "—"
+    rel = (active_chg - spy_chg) if spy_chg is not None else active_chg
+    vr = vol_ratio or 1.0
+    c5 = chg_5d or 0.0
+    if active_chg > 0.3 and rel > 0.4 and vr >= 1.15:
+        return "🔥 放量抢筹"
+    if active_chg > 0 and rel > 0.5 and c5 >= 1.5:
+        return "📈 连续吸筹走强"
+    if (spy_chg is not None and spy_chg < -0.5) and active_chg > -0.1:
+        return "🛡️ 逆势避险流入"
+    if active_chg > 0.5 and rel > 0.3:
+        return "🟢 资金活跃"
+    if active_chg < -0.5 and rel < -0.4 and vr >= 1.15:
+        return "⚠️ 放量流出"
+    if rel < -0.6:
+        return "🔻 跑输大盘"
+    return "⚪ 中性跟随"
+
+
 def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
-    """采集全量行情与新闻，返回 (结构化数据面板 Markdown, 供 LLM 研判的完整上下文)"""
+    """采集全量行情、全市场19大板块异动雷达与新闻，返回 (结构化数据面板 Markdown, 供 LLM 研判的完整上下文)"""
     logger.info("Fetching macro & cross-asset indicators...")
-    macro_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition)) for sym, name in MACRO_TICKERS]
+    macro_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=False)) for sym, name in MACRO_TICKERS]
+    spy_snap = next((s for sym, _, s in macro_snaps if sym == "SPY" and s.get("ok")), {})
+    spy_ref_chg = (
+        spy_snap.get("pre_chg_pct")
+        if (edition == "premarket" and spy_snap.get("pre_chg_pct") is not None)
+        else spy_snap.get("reg_chg_pct")
+    )
 
     logger.info("Fetching core ETFs/ETNs (QQQ, SOXX, SOXL, SOXS, GDXU, GDXD)...")
-    core_snaps = [(sym, name, tag, fetch_symbol_snapshot(sym, edition)) for sym, name, tag in CORE_TICKERS]
+    core_snaps = [(sym, name, tag, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name, tag in CORE_TICKERS]
+
+    logger.info("Fetching 19 US Sector & Thematic ETFs for capital rotation radar...")
+    sector_rows: List[Dict[str, Any]] = []
+    for sym, name, group, kw in US_SECTOR_ETFS:
+        snap = fetch_symbol_snapshot(sym, edition, fetch_news=False)
+        if not snap.get("ok"):
+            continue
+        active_chg = (
+            snap.get("pre_chg_pct")
+            if (edition == "premarket" and snap.get("pre_chg_pct") is not None)
+            else snap.get("reg_chg_pct")
+        )
+        rel_spy = round(active_chg - spy_ref_chg, 2) if (active_chg is not None and spy_ref_chg is not None) else None
+        signal = classify_sector_flow_signal(active_chg, spy_ref_chg, snap.get("vol_ratio"), snap.get("chg_5d_pct"))
+        sector_rows.append(
+            {
+                "sym": sym,
+                "name": name,
+                "group": group,
+                "kw": kw,
+                "snap": snap,
+                "sort_key": active_chg if active_chg is not None else -999.0,
+                "active_chg": active_chg,
+                "rel_spy": rel_spy,
+                "signal": signal,
+            }
+        )
+    sector_rows.sort(key=lambda x: x["sort_key"], reverse=True)
+
+    # 动态针对排名前 3 的异动领涨板块补充专项新闻抓取（发现新板块为什么涨！）
+    top_anomaly_sectors = [r for r in sector_rows[:3] if (r["active_chg"] or 0) > -0.2]
+    sector_specific_rss: List[Tuple[str, List[Dict[str, str]]]] = []
+    for sr in top_anomaly_sectors:
+        q = f"({sr['kw']}) when:1d"
+        sector_specific_rss.append((f"{sr['name']}({sr['sym']})", fetch_google_news_rss(q, max_items=4)))
+
+    sector_rotation_rss = fetch_google_news_rss(
+        '("sector rotation" OR "stock market sectors" OR "S&P 500 sectors" OR "ETF inflows") when:2d',
+        max_items=6,
+    )
 
     logger.info("Fetching SOXX top weighted semiconductor stocks...")
-    soxx_snaps = [(sym, name, weight, fetch_symbol_snapshot(sym, edition)) for sym, name, weight in SOXX_WEIGHT_TICKERS]
+    soxx_snaps = [(sym, name, weight, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name, weight in SOXX_WEIGHT_TICKERS]
 
     logger.info("Fetching Gold Miners top holdings (NEM, AEM, WPM)...")
-    miner_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition)) for sym, name in GOLD_MINER_WEIGHTS]
+    miner_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name in GOLD_MINER_WEIGHTS]
 
     logger.info("Fetching real-time sector RSS news...")
     semi_rss = fetch_google_news_rss("(SOXX OR SOXL OR NVDA OR AMD OR AVGO OR Micron) stock when:1d", max_items=8)
@@ -332,8 +428,39 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
 
     lines.append("")
 
-    # 二、核心关注标的（QQQ / SOXX / SOXL / SOXS / GDXU / GDXD）
-    lines.append("## 二、 核心交易标的行情矩阵")
+    # 二、美股全市场板块异动与资金流向雷达（新增！）
+    lines.append("## 二、 美股全市场板块异动与新资金关注雷达（11大行业 + 8大热门赛道）")
+    if edition == "premarket":
+        lines.append("| 排名 | 板块名称 | ETF代码 | 分类 | 昨收 | 盘前价 | 盘前涨跌 | 相对SPY超额 | 近5日累计 | 盘前成交量 | 资金异动信号 |")
+        lines.append("| :---: | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+        for rank_i, r in enumerate(sector_rows, 1):
+            s = r["snap"]
+            pre_p = f"**{s.get('pre_price')}**" if s.get("pre_price") else f"{s.get('reg_close')}(昨)"
+            rel_s = f"{r['rel_spy']:+.2f}%" if r["rel_spy"] is not None else "—"
+            c5_s = f"{s['chg_5d_pct']:+.2f}%" if s.get("chg_5d_pct") is not None else "—"
+            pv_s = f"{s.get('pre_vol', 0):,}" if s.get("pre_vol") else "—"
+            lines.append(
+                f"| {rank_i} | **{r['name']}** | `{r['sym']}` | {r['group']} | {s.get('reg_close')} | {pre_p} | "
+                f"{fmt_pct(r['active_chg'])} | {rel_s} | {c5_s} | {pv_s} | {r['signal']} |"
+            )
+    else:
+        lines.append("| 排名 | 板块名称 | ETF代码 | 分类 | 收盘价 | 当日涨跌 | 相对SPY超额 | 量比(20D) | 近5日累计 | 盘后涨跌 | RSI(14) | 资金异动信号 |")
+        lines.append("| :---: | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+        for rank_i, r in enumerate(sector_rows, 1):
+            s = r["snap"]
+            rel_s = f"{r['rel_spy']:+.2f}%" if r["rel_spy"] is not None else "—"
+            vr_s = f"**{s.get('vol_ratio')}x**" if (s.get("vol_ratio") or 0) >= 1.15 else (f"{s.get('vol_ratio')}x" if s.get("vol_ratio") else "—")
+            c5_s = f"{s['chg_5d_pct']:+.2f}%" if s.get("chg_5d_pct") is not None else "—"
+            post_c = fmt_pct(s.get("post_chg_pct")) if s.get("post_chg_pct") is not None else "—"
+            lines.append(
+                f"| {rank_i} | **{r['name']}** | `{r['sym']}` | {r['group']} | **{s.get('reg_close')}** | {fmt_pct(s.get('reg_chg_pct'))} | "
+                f"{rel_s} | {vr_s} | {c5_s} | {post_c} | {s.get('rsi14')} | {r['signal']} |"
+            )
+
+    lines.append("")
+
+    # 三、核心关注标的（QQQ / SOXX / SOXL / SOXS / GDXU / GDXD）
+    lines.append("## 三、 核心交易标的行情矩阵（QQQ · 半导体3X · 金矿3X）")
     if edition == "premarket":
         lines.append("| 类别 | 代码 | 名称 | 昨收 | 盘前最新 | 盘前涨跌 | 盘前区间(低~高) | 盘前量 | MA5 / MA20 | RSI(14) | 近10日低~高 |")
         lines.append("| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
@@ -363,8 +490,8 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
 
     lines.append("")
 
-    # 三、SOXX 核心权重成分股追踪表
-    lines.append("## 三、 SOXX 半导体核心权重股共振追踪")
+    # 四、SOXX 核心权重成分股追踪表
+    lines.append("## 四、 SOXX 半导体核心权重股共振追踪")
     weighted_move = 0.0
     total_w = 0.0
     if edition == "premarket":
@@ -409,8 +536,8 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
 
     lines.append("")
 
-    # 四、金矿核心成分股对照（驱动 GDXU / GDXD）
-    lines.append("## 四、 金矿龙头成分股对照（GDXU / GDXD 底层驱动）")
+    # 五、金矿核心成分股对照
+    lines.append("## 五、 金矿龙头成分股对照（GDXU / GDXD 底层驱动）")
     if edition == "premarket":
         lines.append("| 代码 | 名称 | 昨收 | 盘前价 | 盘前涨跌 | MA5 / MA20 | RSI(14) |")
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
@@ -433,10 +560,19 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
 
     data_tables_md = "\n".join(lines)
 
-    # 汇总去重新闻供 LLM 提炼
+    # 汇总去重新闻供 LLM 提炼（增加板块轮动与领涨异动板块新闻！）
     seen_titles = set()
     news_digest_lines: List[str] = []
-    for bucket_name, items in [("宏观与纳指资讯", macro_rss), ("半导体与SOXX资讯", semi_rss), ("黄金与金矿资讯", gold_rss)]:
+    news_buckets: List[Tuple[str, List[Dict[str, str]]]] = [
+        ("美股板块轮动与资金流向资讯", sector_rotation_rss),
+        *[(f"今日异动领涨板块【{label}】专项资讯", items) for label, items in sector_specific_rss],
+        ("宏观与纳指资讯", macro_rss),
+        ("半导体与SOXX资讯", semi_rss),
+        ("黄金与金矿资讯", gold_rss),
+    ]
+    for bucket_name, items in news_buckets:
+        if not items:
+            continue
         news_digest_lines.append(f"### {bucket_name}")
         for it in items:
             t = it["title"]
@@ -444,7 +580,7 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
                 seen_titles.add(t)
                 news_digest_lines.append(f"- [{it.get('pub_time', '')}] {t}")
 
-    news_digest_lines.append("### 个股直连最新快讯 (Yahoo Finance)")
+    news_digest_lines.append("### 核心个股直连快讯 (Yahoo Finance)")
     for group in (core_snaps, soxx_snaps, miner_snaps):
         for tup in group:
             snap = tup[-1]
@@ -454,7 +590,7 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
                     seen_titles.add(t)
                     news_digest_lines.append(f"- [{n['symbol']} | {n['pub_time']}] {t} — {n['summary']}")
 
-    llm_context = f"{data_tables_md}\n\n## 实时采集新闻池\n" + "\n".join(news_digest_lines[:45])
+    llm_context = f"{data_tables_md}\n\n## 实时采集新闻池\n" + "\n".join(news_digest_lines[:60])
     return data_tables_md, llm_context
 
 
@@ -463,61 +599,56 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
     primary_model = cfg.litellm_model or "gemini/gemini-4-hydrogen"
     fallbacks = list(cfg.litellm_fallback_models or ["gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
-
-    deployment_params: Dict[str, Dict[str, Any]] = {}
-    for entry in (cfg.llm_model_list or []):
-        m_name = entry.get("model_name")
-        if m_name and isinstance(entry.get("litellm_params"), dict):
-            deployment_params[m_name] = dict(entry["litellm_params"])
-
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
     if edition == "premarket":
         role_desc = (
-            f"你是一位专注美股科技与大宗杠杆ETF的华尔街资深交易策略师。当前是美东时间 {date_str} 开盘前 1 小时（08:30 ET），"
-            "请基于以下刚刚采集的【盘前实时行情、期货跨资产指标、SOXX权重股盘前矩阵及隔夜/盘前新闻】，撰写《盘前日报》的深度研判部分。"
+            f"你是一位专注美股全市场板块轮动与高倍杠杆ETF的华尔街资深策略师。当前是美东时间 {date_str} 开盘前 1 小时（08:30 ET），"
+            "请基于以下刚刚采集的【盘前实时行情、全市场19大行业与主题板块异动矩阵、SOXX权重股盘前矩阵及隔夜/盘前新闻】，撰写《美股盘前日报》的深度研判部分。"
         )
         sections_req = """请严格按以下 Markdown 章节输出（中文，直接给干货数据与点位，严禁空话套话）：
 
 ### 🎯 一、 盘前核心结论与多空风向速览
-- 用 3~4 条要点一句话定调今日开盘环境（纳指期货、美债/美元/VIX、半导体盘前强弱、黄金期货与金矿盘前方向）。
+- 用 3~4 条要点定调今日开盘环境（纳指/标普期货、美债/美元/VIX、风险偏好是进攻还是防御）。
 - 给出今日开盘初段倾向评分（0~100）：`QQQ`、`SOXX（决定 SOXL vs SOXS）`、`金矿（决定 GDXU vs GDXD）`。
 
-### 🔬 二、 半导体板块（SOXX / SOXL / SOXS）及核心权重盘前拆解
-- **权重股共振诊断**：点名盘前领涨/领跌的 SOXX 核心权重股（如 AMD、AVGO、MU、NVDA、INTC、TXN、QCOM 等及 TSM/AMAT 联动），判断是全面共振还是个别财报/消息分化。
-- **SOXX / SOXL / SOXS 开盘交易预案**：结合昨收、盘前价、MA5/MA20 及近10日高低点，给出今日开盘观察位、顺势做多（`SOXL`）或对冲做空（`SOXS`）的触发条件与日内止损纪律（提醒3倍ETF日内波动损耗）。
+### 🧭 二、 全市场板块异动与新资金风口雷达（重点发现新机会！）
+- 基于【11大GICS行业 + 8大热门赛道盘前矩阵】与【板块专项资讯】，明确回答：**当前盘前有没有新的板块开始获得增量资金关注或异动领涨？**
+- 点评资金流向结构：资金是在抱团大科技（`XLK`/`XLC`），还是在切向新进攻风口（如AI软件 `IGV`、生物医药 `XBI`、核电电力 `URA`/`XLU`、军工航天 `ITA`、加密 `IBIT`、中小盘 `IWM`、中概 `KWEB`），抑或躲进传统周期/防御避风港（能源 `XLE`、金融 `XLF`、医疗 `XLV`、必选消费 `XLP`、长债 `TLT`）？结合相关板块新闻说明背后的催化原因。
 
-### 🥇 三、 三倍金矿（GDXU / GDXD）盘前策略拆解
-- 分析 COMEX 黄金期货（`GC=F`）、美元指数（`DXY`）、10Y美债收益率与金矿龙头（`NEM`/`AEM`/`WPM`）盘前联动。
-- 给出 `GDXU`（3倍做多金矿）与 `GDXD`（3倍做空金矿）的开盘关键位与操作应对。
+### 🔬 三、 半导体板块（SOXX / SOXL / SOXS）及核心权重盘前拆解
+- **权重股共振诊断**：点名盘前领涨/领跌的 SOXX 核心权重股（AMD、AVGO、MU、NVDA、INTC、TXN、QCOM 等及 TSM/AMAT 联动）。
+- **SOXX / SOXL / SOXS 开盘交易预案**：给出今日开盘观察位、做多（`SOXL`）或做空（`SOXS`）触发条件与止损纪律。
 
-### 📈 四、 QQQ 纳指大盘开盘关键位
-- 结合 `NQ=F` 与权重科技股盘前表现，给出 `QQQ` 今日核心支撑位、阻力位与开盘前30分钟观察要点。
+### 🥇 四、 三倍金矿（GDXU / GDXD）盘前策略拆解
+- 分析黄金期货（`GC=F`）、美元/美债利率与金矿龙头（`NEM`/`AEM`/`WPM`）盘前联动，给出 `GDXU` / `GDXD` 开盘关键位。
 
-### 📰 五、 隔夜与盘前核心新闻催化提炼（中译精要）
-- 从新闻池中提炼最关键的 5~8 条盘前市场/半导体/黄金消息（翻译成简洁中文并注明对哪个标的偏利好/利空）。"""
+### 📈 五、 QQQ 纳指开盘关键位与盘前重点新闻精要
+- 给出 `QQQ` 今日核心支撑/阻力位，并提炼 6~8 条最关键的隔夜/盘前新闻（含全市场新异动板块新闻、半导体及黄金消息，中译精要并标注影响标的）。"""
     else:
         role_desc = (
-            f"你是一位专注美股科技与大宗杠杆ETF的华尔街资深交易策略师。当前是美东时间 {date_str} 收盘后 2 小时（18:00 ET），"
-            "请基于以下刚刚采集的【当日盘中完整K线指标 + 16:00~18:00 盘后2小时实时异动 + SOXX权重股表现 + 当日盘中/盘后新闻】，撰写《收盘日报》的深度复盘部分。"
+            f"你是一位专注美股全市场板块轮动与高倍杠杆ETF的华尔街资深策略师。当前是美东时间 {date_str} 收盘后 2 小时（18:00 ET），"
+            "请基于以下刚刚采集的【当日盘中完整K线 + 16:00~18:00 盘后2小时实时异动 + 全市场19大板块资金异动雷达 + SOXX权重股表现 + 当日盘中/盘后新闻】，撰写《美股收盘日报》的深度复盘部分。"
         )
         sections_req = """请严格按以下 Markdown 章节输出（中文，直接给干货数据与点位，严禁空话套话）：
 
 ### 🎯 一、 当日盘中定调与盘后 2 小时异动警报
-- 总结今日美股常规时段主线逻辑，并**重点高亮 16:00~18:00 盘后 2 小时内是否有显著跳空异动**（特别是 `QQQ`、`SOXX`/`SOXL`/`SOXS`、`GDXU`/`GDXD` 或权重股盘后财报/消息冲击）。
+- 总结今日美股常规时段主线逻辑，并**重点高亮 16:00~18:00 盘后 2 小时内是否有显著跳空异动**（特别是 `QQQ`、`SOXX`/`SOXL`/`SOXS`、`GDXU`/`GDXD` 或异常跳空的行业板块）。
 
-### 🔬 二、 半导体（SOXX / SOXL / SOXS）盘中复盘与盘后追踪
-- **SOXX 权重贡献拆解**：复盘今日盘中哪些权重股（AMD、AVGO、MU、NVDA、INTC、TXN、QCOM 等）主导涨跌、量比是否放大，以及盘后2小时哪些成分股出现异动。
-- **SOXL / SOXS 趋势与次日预案**：结合收盘均线位置（MA5/MA20）、RSI(14) 与盘后最新价，给出隔夜风险评估及明日关键支撑/压力位。
+### 🧭 二、 全市场板块异动与增量资金风口追踪（重点挖掘新资金方向！）
+- 基于【19大板块矩阵的当日涨跌、相对SPY超额、20日量比、近5日累计涨幅及资金异动信号】：
+  1. **新资金关注信号**：重点点名今日出现 **`🔥 放量抢筹`（跑赢SPY且量比≥1.15x）**、**`📈 连续吸筹走强`（5日趋势领跑）** 或 **`🛡️ 逆势避险流入`** 的板块（不管是能源 `XLE`、金融 `XLF`、电力核电 `XLU`/`URA`、软件 `IGV`、生物医药 `XBI`/`XLV`、军工 `ITA`、中小盘 `IWM` 还是中概 `KWEB`），结合新闻深挖**为什么资金开始流入这些板块，是一日游还是新主线萌芽**？
+  2. **资金撤离警示**：点名放量流出或持续跑输大盘的弱势板块，看清全场资金大搬家的真实路径。
 
-### 🥇 三、 三倍金矿（GDXU / GDXD）盘中与盘后复盘
-- 复盘黄金期货（`GC=F`）、美元/美债利率与金矿股（`GDX`/`NEM`/`AEM`/`WPM`）今日表现是否背离或共振，评估 `GDXU` / `GDXD` 当前技术位置与次日关注点。
+### 🔬 三、 半导体（SOXX / SOXL / SOXS）盘中复盘与盘后追踪
+- **SOXX 权重贡献拆解**：复盘今日盘中哪些权重股主导涨跌、量比特征，以及盘后2小时哪些成分股出现异动。
+- **SOXL / SOXS 趋势与次日预案**：结合收盘均线、RSI(14) 与盘后最新价，给出隔夜风险评估及明日关键支撑/压力位。
 
-### 📈 四、 QQQ 纳指趋势结构与次日观察点
-- 评估 `QQQ` 日内振幅、量比与盘后表现，给出下一交易日多空分水岭点位。
+### 🥇 四、 三倍金矿（GDXU / GDXD）盘中与盘后复盘
+- 复盘黄金期货（`GC=F`）、美元/美债与金矿股（`GDX`/`NEM`/`AEM`/`WPM`）表现，给出 `GDXU` / `GDXD` 次日关键位。
 
-### 📰 五、 当日盘中与盘后重点新闻梳理（中译精要）
-- 从新闻池中提炼最核心的 5~8 条当日盘中及盘后催化事件（翻译成简洁中文并点明受影响标的）。"""
+### 📈 五、 QQQ 趋势分水岭与当日重点新闻梳理（含板块异动新闻）
+- 给出 `QQQ` 下一交易日多空分水岭点位，并提炼 6~8 条当日盘中及盘后核心催化新闻（涵盖今日新崛起板块的驱动新闻、半导体、宏观与黄金消息，中译精要并点明映射ETF/个股）。"""
 
     prompt = f"{role_desc}\n\n{sections_req}\n\n---\n以下为实时抓取的市场数据与新闻池：\n\n{llm_context}"
 
@@ -525,15 +656,12 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
     last_err: Optional[Exception] = None
     for model_name in models_to_try:
         try:
-            kwargs: Dict[str, Any] = {
-                "model": model_name,
-                "messages": [{"role": "user", "content": prompt}],
-                "api_key": api_key,
-            }
-            if model_name in deployment_params and "reasoning_effort" in deployment_params[model_name]:
-                kwargs["reasoning_effort"] = deployment_params[model_name]["reasoning_effort"]
             logger.info("Calling LLM model: %s ...", model_name)
-            resp = litellm.completion(**kwargs)
+            resp = litellm.completion(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                api_key=api_key,
+            )
             content = (resp.choices[0].message.content or "").strip()
             if content:
                 return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` | 免责声明：本报告仅供量化与投研辅助参考，3倍杠杆 ETF/ETN（SOXL/SOXS/GDXU/GDXD）存在高波动与日内复利损耗风险，不构成投资建议。*"
@@ -568,7 +696,7 @@ def main() -> int:
 
     edition_cn = "盘前日报" if args.edition == "premarket" else "收盘日报"
     edition_icon = "🌅" if args.edition == "premarket" else "🌙"
-    sub_desc = "开盘前 1 小时 · 隔夜与盘前情报汇总" if args.edition == "premarket" else "收盘后 2 小时 · 当日盘中复盘与盘后异动追踪"
+    sub_desc = "开盘前 1 小时 · 盘前行情 + 全市场板块异动与情报" if args.edition == "premarket" else "收盘后 2 小时 · 盘中复盘 + 盘后异动 + 全市场板块资金雷达"
 
     logger.info("Starting %s (%s)...", edition_cn, ny_date_str)
     data_tables_md, llm_context = build_data_markdown(args.edition, now_ny)
@@ -578,7 +706,7 @@ def main() -> int:
         f"# {edition_icon} 美股{edition_cn}（{ny_date_str}）\n\n"
         f"> **报告版本**：**{edition_cn}**（{sub_desc}）  \n"
         f"> **生成时间**：美东 `{now_ny.strftime('%Y-%m-%d %H:%M %Z')}` ｜ 北京 `{now_bj.strftime('%Y-%m-%d %H:%M')}`  \n"
-        f"> **覆盖标的**：`QQQ` ｜ 半导体 `SOXX` / `SOXL`(3X多) / `SOXS`(3X空) 及前十大权重股 ｜ 金矿 `GDXU`(3X多) / `GDXD`(3X空)\n\n"
+        f"> **覆盖范围**：全市场 19 大行业/热门赛道资金异动雷达 ｜ `QQQ` ｜ 半导体 `SOXX`/`SOXL`/`SOXS` 及十大权重 ｜ 金矿 `GDXU`/`GDXD`\n\n"
         f"---\n\n"
     )
 
@@ -592,7 +720,7 @@ def main() -> int:
 
     cfg = get_config()
     sender = EmailSender(cfg)
-    subject = f"{edition_icon} {edition_cn} | 美股 QQQ · 半导体(SOXX/SOXL/SOXS) · 金矿(GDXU/GDXD) - {ny_date_str}"
+    subject = f"{edition_icon} {edition_cn} | 美股板块异动雷达 · QQQ · 半导体(SOXL/SOXS) · 金矿(GDXU/GDXD) - {ny_date_str}"
     if sender._is_email_configured():
         ok = sender.send_to_email(content=full_report_md, subject=subject)
         if not ok:
