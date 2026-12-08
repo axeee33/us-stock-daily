@@ -680,7 +680,12 @@ def main() -> int:
 
     now_ny = dt.datetime.now(NY_TZ)
     now_bj = dt.datetime.now(BJ_TZ)
-    ny_date_str = now_ny.strftime("%Y-%m-%d")
+    # 若收盘日报因云端定时队列延迟跨过美东午夜（00:00~06:59 ET），自动归属刚收盘的前一美股交易日
+    if args.edition == "postmarket" and now_ny.hour < 7:
+        session_date = (now_ny - dt.timedelta(hours=8)).date()
+    else:
+        session_date = now_ny.date()
+    ny_date_str = session_date.strftime("%Y-%m-%d")
 
     if not args.force_run:
         if args.check_ny_hour is not None and now_ny.hour != args.check_ny_hour:
@@ -690,7 +695,7 @@ def main() -> int:
                 args.check_ny_hour,
             )
             return 0
-        if not is_us_trading_day(now_ny.date()):
+        if not is_us_trading_day(session_date):
             logger.info("Skipping run: %s is not a NYSE trading session.", ny_date_str)
             return 0
 
@@ -714,7 +719,7 @@ def main() -> int:
 
     reports_dir = Path("reports")
     reports_dir.mkdir(parents=True, exist_ok=True)
-    report_file = reports_dir / f"us_{args.edition}_{now_ny.strftime('%Y%m%d')}.md"
+    report_file = reports_dir / f"us_{args.edition}_{session_date.strftime('%Y%m%d')}.md"
     report_file.write_text(full_report_md, encoding="utf-8")
     logger.info("Saved report to %s", report_file)
 
