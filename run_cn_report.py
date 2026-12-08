@@ -531,13 +531,18 @@ def main() -> int:
     args = parser.parse_args()
 
     now_bj = dt.datetime.now(BJ_TZ)
-    bj_date_str = now_bj.strftime("%Y-%m-%d")
+    # 若因云端定时队列延迟跨过北京午夜（00:00~08:59 CST，次日开盘前），自动归属刚收盘的前一A股交易日
+    if now_bj.hour < 9:
+        session_date = (now_bj - dt.timedelta(hours=10)).date()
+    else:
+        session_date = now_bj.date()
+    bj_date_str = session_date.strftime("%Y-%m-%d")
 
-    if not args.force_run and not is_cn_trading_day(now_bj.date()):
+    if not args.force_run and not is_cn_trading_day(session_date):
         logger.info("Skipping run: %s is not an A-share (XSHG) trading day.", bj_date_str)
         return 0
 
-    phase_tag = "收盘日报" if now_bj.hour >= 15 else "盘中实测预览版（正式版每日15:15收盘后自动推送）"
+    phase_tag = "收盘日报" if (now_bj.hour >= 15 or now_bj.hour < 9) else "盘中实测预览版（正式版每日15:15收盘后自动推送）"
     logger.info("Starting A股%s (%s)...", phase_tag, bj_date_str)
 
     data_tables_md, llm_context = build_cn_data_markdown(bj_date_str)
@@ -554,7 +559,7 @@ def main() -> int:
 
     reports_dir = Path("reports")
     reports_dir.mkdir(parents=True, exist_ok=True)
-    report_file = reports_dir / f"cn_close_{now_bj.strftime('%Y%m%d')}.md"
+    report_file = reports_dir / f"cn_close_{session_date.strftime('%Y%m%d')}.md"
     report_file.write_text(full_report_md, encoding="utf-8")
     logger.info("Saved A-share report to %s", report_file)
 
