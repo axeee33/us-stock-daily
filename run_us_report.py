@@ -140,17 +140,91 @@ def compute_rsi(series: pd.Series, period: int = 14) -> Optional[float]:
 
 
 def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) -> Dict[str, Any]:
-    """拉取日线技术指标（含近5日动量）+ 5分钟级盘前/盘中/盘后分时精确切分"""
+    """拉取日线技术指标（含近5日动量）+ 5分钟级盘前/盘中/盘后分时精确切分（自动修补雅虎盘后时段当日日线 Close=NaN 问题）"""
     out: Dict[str, Any] = {"symbol": symbol, "ok": False}
     try:
         ticker = yf.Ticker(symbol)
-        hist_d = ticker.history(period="2mo", interval="1d", auto_adjust=False)
-        if hist_d is None or hist_d.empty:
+        raw_hist_d = ticker.history(period="2mo", interval="1d", auto_adjust=False)
+        if raw_hist_d is None or raw_hist_d.empty:
             return out
 
-        hist_d = hist_d.dropna(subset=["Close"])
+        raw_hist_d = raw_hist_d.copy()
+        hist_5m = ticker.history(period="5d", interval="5m", prepost=True, auto_adjust=False)
+        if hist_5m is not None and not hist_5m.empty:
+            hist_5m = hist_5m.copy()
+            hist_5m.index = hist_5m.index.tz_convert(NY_TZ)
+
+        def _resolve_intraday_regular_bar(target_date: dt.date) -> Optional[Dict[str, float]]:
+            if hist_5m is None or hist_5m.empty:
+                return None
+            r_intra = hist_5m[
+                (hist_5m.index.date == target_date)
+                & (hist_5m.index.time >= dt.time(9, 30))
+                & (hist_5m.index.time < dt.time(16, 0))
+            ]
+            if r_intra.empty:
+                return None
+            i_close = float(r_intra["Close"].iloc[-1])
+            i_open = float(r_intra["Open"].iloc[0])
+            i_high = float(r_intra["High"].max())
+            i_low = float(r_intra["Low"].min())
+            i_vol = float(r_intra["Volume"].sum())
+            best_close = i_close
+            best_vol = i_vol
+            # 若当日常规交易已接近或完成收盘（>=15:50 ET），优先取雅虎官方 regularMarketPrice 收盘集合竞价精确值
+            if target_date == hist_5m.index[-1].date() and r_intra.index[-1].time() >= dt.time(15, 50):
+                try:
+                    fi_price = getattr(ticker.fast_info, "last_price", None)
+                    if fi_price and float(fi_price) > 0 and i_close > 0:
+                        if abs(float(fi_price) - i_close) / i_close < 0.025:
+                            best_close = float(fi_price)
+                    fi_vol = getattr(ticker.fast_info, "last_volume", None)
+                    if fi_vol and float(fi_vol) > best_vol:
+                        best_vol = float(fi_vol)
+                except Exception:
+                    pass
+            return {
+                "Open": i_open,
+                "High": max(i_high, best_close),
+                "Low": min(i_low, best_close),
+                "Close": best_close,
+                "Volume": best_vol,
+            }
+
+        # 1) 修补雅虎财经在美股收盘后~午夜清算前当日 1D K线 Close=NaN 的已知缺陷
+        for idx_val in list(raw_hist_d.index):
+            if pd.isna(raw_hist_d.loc[idx_val, "Close"]):
+                r_date = pd.Timestamp(idx_val).date()
+                patched = _resolve_intraday_regular_bar(r_date)
+                if patched:
+                    raw_hist_d.loc[idx_val, "Close"] = patched["Close"]
+                    if pd.isna(raw_hist_d.loc[idx_val, "Open"]) or float(raw_hist_d.loc[idx_val, "Open"] or 0) <= 0:
+                        raw_hist_d.loc[idx_val, "Open"] = patched["Open"]
+                    if pd.isna(raw_hist_d.loc[idx_val, "High"]) or float(raw_hist_d.loc[idx_val, "High"] or 0) <= 0:
+                        raw_hist_d.loc[idx_val, "High"] = patched["High"]
+                    else:
+                        raw_hist_d.loc[idx_val, "High"] = max(float(raw_hist_d.loc[idx_val, "High"]), patched["Close"])
+                    if pd.isna(raw_hist_d.loc[idx_val, "Low"]) or float(raw_hist_d.loc[idx_val, "Low"] or 0) <= 0:
+                        raw_hist_d.loc[idx_val, "Low"] = patched["Low"]
+                    else:
+                        raw_hist_d.loc[idx_val, "Low"] = min(float(raw_hist_d.loc[idx_val, "Low"]), patched["Close"])
+                    if pd.isna(raw_hist_d.loc[idx_val, "Volume"]) or float(raw_hist_d.loc[idx_val, "Volume"] or 0) <= 0:
+                        raw_hist_d.loc[idx_val, "Volume"] = patched["Volume"]
+
+        hist_d = raw_hist_d.dropna(subset=["Close"]).copy()
         if hist_d.empty:
             return out
+
+        # 2) 若当日常规交易已开盘/收盘但 1D 表尚未生成当日行，则直接用 5m 常规时段合成当日日线行（盘前 08:30 因尚无 09:30+ K线不会误合成）
+        if hist_5m is not None and not hist_5m.empty:
+            latest_5m_date = hist_5m.index[-1].date()
+            if pd.Timestamp(hist_d.index[-1]).date() < latest_5m_date:
+                patched_latest = _resolve_intraday_regular_bar(latest_5m_date)
+                if patched_latest:
+                    new_ts = pd.Timestamp(latest_5m_date).tz_localize(hist_d.index.tz) if hist_d.index.tz is not None else pd.Timestamp(latest_5m_date)
+                    new_row = {col: 0.0 for col in hist_d.columns}
+                    new_row.update(patched_latest)
+                    hist_d.loc[new_ts] = new_row
 
         last_row = hist_d.iloc[-1]
         prev_row = hist_d.iloc[-2] if len(hist_d) >= 2 else last_row
@@ -206,11 +280,7 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
             }
         )
 
-        hist_5m = ticker.history(period="5d", interval="5m", prepost=True, auto_adjust=False)
         if hist_5m is not None and not hist_5m.empty:
-            idx_ny = hist_5m.index.tz_convert(NY_TZ)
-            hist_5m = hist_5m.copy()
-            hist_5m.index = idx_ny
             latest_session_date = hist_5m.index[-1].date()
             day_bars = hist_5m[hist_5m.index.date == latest_session_date]
 
@@ -239,7 +309,9 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
                 )
 
             if not post_bars.empty:
-                base_reg_close = float(intra_bars["Close"].iloc[-1]) if not intra_bars.empty else reg_close
+                base_reg_close = reg_close if last_bar_date == latest_session_date else (
+                    float(intra_bars["Close"].iloc[-1]) if not intra_bars.empty else reg_close
+                )
                 post_last = float(post_bars["Close"].iloc[-1])
                 post_high = float(post_bars["High"].max())
                 post_low = float(post_bars["Low"].min())
