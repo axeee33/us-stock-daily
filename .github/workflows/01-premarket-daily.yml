@@ -2,11 +2,11 @@ name: 🌅 盘前日报 (美东开盘前1小时 08:30 ET)
 
 on:
   schedule:
-    - cron: '30 12,13 * * 1-5'
+    - cron: '27 13 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
-        description: '强制立即运行（跳过时段/交易日门控）'
+        description: '强制立即运行（跳过交易日历门控）'
         required: false
         default: true
         type: boolean
@@ -21,18 +21,65 @@ jobs:
     timeout-minutes: 20
 
     steps:
+      - name: 防重检查（避免云端延迟队列重复发送）
+        id: dedup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WF_FILE: 01-premarket-daily.yml
+        run: |
+          python - <<'PY'
+          import datetime as dt, json, os, urllib.request
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          out_path = os.environ["GITHUB_OUTPUT"]
+          if event != "schedule":
+              with open(out_path, "a") as f:
+                  f.write("skip=false\n")
+              raise SystemExit(0)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          wf = os.environ["WF_FILE"]
+          cur_id = str(os.environ.get("GITHUB_RUN_ID", ""))
+          url = f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/runs?status=completed&per_page=10"
+          req = urllib.request.Request(url, headers={
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+          })
+          skip = False
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              now = dt.datetime.now(dt.timezone.utc)
+              for r in data.get("workflow_runs", []):
+                  if str(r.get("id")) == cur_id:
+                      continue
+                  if r.get("conclusion") == "success" and r.get("created_at"):
+                      cdt = dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+                      age_h = (now - cdt).total_seconds() / 3600.0
+                      if age_h <= 14.0:
+                          print(f"Already succeeded {age_h:.2f}h ago (run {r.get('id')}); skipping delayed duplicate schedule.")
+                          skip = True
+                          break
+          except Exception as exc:
+              print(f"Dedup check warning (continuing): {exc}")
+          with open(out_path, "a") as f:
+              f.write(f"skip={'true' if skip else 'false'}\n")
+          PY
+
       - name: 检出底层框架 (daily_stock_analysis)
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/checkout@v5
         with:
           repository: ZhuLinsen/daily_stock_analysis
+          ref: a780a5b15d8d67639c9db61a4d7914166c34e9ab
           path: dsa
 
       - name: 检出定制脚本 (us-stock-daily)
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/checkout@v5
         with:
           path: custom
 
       - name: 设置 Python 环境
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -40,12 +87,15 @@ jobs:
           cache-dependency-path: dsa/requirements.txt
 
       - name: 安装依赖
+        if: steps.dedup.outputs.skip != 'true'
         run: |
           pip install --upgrade pip
           pip install -r dsa/requirements.txt
+          python -c "import litellm" || pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0"
           cp custom/run_us_report.py dsa/run_us_report.py
 
       - name: 生成并推送盘前日报
+        if: steps.dedup.outputs.skip != 'true'
         working-directory: dsa
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -63,16 +113,17 @@ jobs:
           if [ -n "$LITELLM_CONFIG_YAML" ]; then
             echo "$LITELLM_CONFIG_YAML" > ./litellm_config.yaml
           fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_run }}" != "false" ]; then
             python run_us_report.py --edition premarket --force-run
           else
-            python run_us_report.py --edition premarket --check-ny-hour 8
+            python run_us_report.py --edition premarket
           fi
 
       - name: 归档报告产物
         uses: actions/upload-artifact@v6
-        if: always()
+        if: always() && steps.dedup.outputs.skip != 'true'
         with:
           name: premarket-report-${{ github.run_number }}
           path: dsa/reports/
+          if-no-files-found: ignore
           retention-days: 30
