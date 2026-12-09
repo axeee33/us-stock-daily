@@ -2,7 +2,7 @@ name: 🇨🇳 A股收盘日报 (北京时间 15:15)
 
 on:
   schedule:
-    - cron: '17 7 * * 1-5'    # 周一至周五 UTC 07:17 = 北京时间 15:17（避开整刻钟队列拥堵）
+    - cron: '15 7 * * 1-5'   # 周一至周五 UTC 07:15 = 北京时间 15:15
   workflow_dispatch:
     inputs:
       force_run:
@@ -21,11 +21,12 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: 防重检查（避免云端延迟队列重复发送）
+      - name: 防重与冬夏令时校验
         id: dedup
         env:
           GH_TOKEN: ${{ github.token }}
           WF_FILE: 03-cn-close-daily.yml
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           python - <<'PY'
           import datetime as dt, json, os, urllib.request
