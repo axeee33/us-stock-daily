@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 美股专属双版本日报生成器（盘前日报 & 收盘日报）
-- 盘前日报 (premarket): 美股开盘前 1 小时 (08:30 ET) 运行，聚焦隔夜/盘前行情、全市场板块异动资金风向、SOXX 权重股盘前共振与盘前新闻。
-- 收盘日报 (postmarket): 美股收盘后 2 小时 (18:00 ET) 运行，聚焦当日盘中全场表现 + 16:00-18:00 盘后异动、全市场板块资金流入雷达、权重股贡献度与盘中/盘后新闻。
+- 盘前日报 (premarket): 美东 08:00 ET（北京冬令时 21:00 / 夏令时 20:00，开盘前 1.5 小时）运行，聚焦隔夜/盘前行情、全市场板块异动资金风向、SOXX 权重股盘前共振与盘前新闻。
+- 收盘日报 (postmarket): 美东 18:00 ET（北京冬令时次日 07:00 / 夏令时次日 06:00，收盘后 2 小时）运行，聚焦当日盘中全场表现 + 16:00-18:00 盘后异动、全市场板块资金流入雷达、权重股贡献度与盘中/盘后新闻。
 """
 from __future__ import annotations
 
@@ -675,7 +675,7 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
 
     if edition == "premarket":
         role_desc = (
-            f"你是一位专注美股全市场板块轮动与高倍杠杆ETF的华尔街资深策略师。当前是美东时间 {date_str} 开盘前 1 小时（08:30 ET），"
+            f"你是一位专注美股全市场板块轮动与高倍杠杆ETF的华尔街资深策略师。当前是美东时间 {date_str} 盘前时段（08:00 ET，开盘前 1.5 小时），"
             "请基于以下刚刚采集的【盘前实时行情、全市场19大行业与主题板块异动矩阵、SOXX权重股盘前矩阵及隔夜/盘前新闻】，撰写《美股盘前日报》的深度研判部分。"
         )
         sections_req = """请严格按以下 Markdown 章节输出（中文，直接给干货数据与点位，严禁空话套话）：
@@ -767,13 +767,19 @@ def main() -> int:
                 args.check_ny_hour,
             )
             return 0
+        if args.edition == "premarket" and not (4 <= now_ny.hour < 12):
+            logger.warning(
+                "Skipping stale delayed premarket run: current NY time %s is outside 04:00-11:59 ET window.",
+                now_ny.strftime("%Y-%m-%d %H:%M %Z"),
+            )
+            return 0
         if not is_us_trading_day(session_date):
             logger.info("Skipping run: %s is not a NYSE trading session.", ny_date_str)
             return 0
 
     edition_cn = "盘前日报" if args.edition == "premarket" else "收盘日报"
     edition_icon = "🌅" if args.edition == "premarket" else "🌙"
-    sub_desc = "开盘前 1 小时 · 盘前行情 + 全市场板块异动与情报" if args.edition == "premarket" else "收盘后 2 小时 · 盘中复盘 + 盘后异动 + 全市场板块资金雷达"
+    sub_desc = "北京冬令时 21:00 / 夏令时 20:00（美东 08:00）· 盘前行情 + 全市场板块异动与情报" if args.edition == "premarket" else "收盘后 2 小时（美东 18:00）· 盘中复盘 + 盘后异动 + 全市场板块资金雷达"
 
     logger.info("Starting %s (%s)...", edition_cn, ny_date_str)
     data_tables_md, llm_context = build_data_markdown(args.edition, now_ny)
