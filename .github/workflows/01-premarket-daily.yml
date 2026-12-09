@@ -1,12 +1,13 @@
-name: 🌅 盘前日报 (美东开盘前1小时 08:30 ET)
+name: 🌅 美股盘前日报 (北京冬令时 21:00 / 夏令时 20:00)
 
 on:
   schedule:
-    - cron: '27 13 * * 1-5'
+    - cron: '0 13 * * 1-5'   # 冬令时 (EST, UTC-5)
+    - cron: '0 12 * * 1-5'   # 夏令时 (EDT, UTC-4)
   workflow_dispatch:
     inputs:
       force_run:
-        description: '强制立即运行（跳过交易日历门控）'
+        description: '强制立即运行（跳过交易日历与时段门控）'
         required: false
         default: true
         type: boolean
@@ -21,11 +22,12 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: 防重检查（避免云端延迟队列重复发送）
+      - name: 防重与冬夏令时校验
         id: dedup
         env:
           GH_TOKEN: ${{ github.token }}
           WF_FILE: 01-premarket-daily.yml
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
           python - <<'PY'
           import datetime as dt, json, os, urllib.request
@@ -34,6 +36,19 @@ jobs:
           if event != "schedule":
               with open(out_path, "a") as f:
                   f.write("skip=false\n")
+              raise SystemExit(0)
+          from zoneinfo import ZoneInfo
+          is_dst = bool(dt.datetime.now(ZoneInfo("America/New_York")).dst())
+          sched = os.environ.get("EVENT_SCHEDULE", "")
+          if is_dst and " 13 " in sched:
+              print(f"Currently US Summer EDT (DST=True); skipping winter cron ({sched}).")
+              with open(out_path, "a") as f:
+                  f.write("skip=true\n")
+              raise SystemExit(0)
+          if (not is_dst) and " 12 " in sched:
+              print(f"Currently US Winter EST (DST=False); skipping summer cron ({sched}).")
+              with open(out_path, "a") as f:
+                  f.write("skip=true\n")
               raise SystemExit(0)
           repo = os.environ["GITHUB_REPOSITORY"]
           wf = os.environ["WF_FILE"]
