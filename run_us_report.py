@@ -743,10 +743,52 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
     raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
 
 
+def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
+    """检查 Gmail 收件箱是否已在当期有效时段内收到相同主题日报，彻底杜绝多触发源重复发信（异常时自动放行确保必达）"""
+    sender_addr = (os.getenv("EMAIL_SENDER") or "").strip()
+    sender_pwd = (os.getenv("EMAIL_PASSWORD") or "").strip()
+    if not sender_addr or not sender_pwd or "@gmail.com" not in sender_addr.lower():
+        return False
+    try:
+        import email as py_email
+        import email.header as py_hdr
+        import imaplib
+
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=12) as imap:
+            imap.login(sender_addr, sender_pwd)
+            imap.select("INBOX", readonly=True)
+            typ, data = imap.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                return False
+            for mid in reversed(data[0].split()[-35:]):
+                _, msg_data = imap.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (DATE SUBJECT)])")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                msg = py_email.message_from_bytes(msg_data[0][1])
+                parts = py_hdr.decode_header(msg.get("Subject", ""))
+                decoded_subj = "".join(
+                    (p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else str(p))
+                    for p, enc in parts
+                ).strip()
+                if decoded_subj != subject.strip():
+                    continue
+                date_hdr = (msg.get("Date") or "").strip()
+                if date_hdr:
+                    sent_dt = email.utils.parsedate_to_datetime(date_hdr).astimezone(dt.timezone.utc)
+                    if sent_dt < min_sent_utc:
+                        continue
+                logger.info("Gmail Dedup: '%s' already delivered (Date: %s). Skipping duplicate.", subject, date_hdr)
+                return True
+    except Exception as exc:
+        logger.warning("Gmail IMAP dedup check skipped (fail-open to guarantee delivery): %s", exc)
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="US Stock Premarket & Postmarket Daily Report")
     parser.add_argument("--edition", choices=["premarket", "postmarket"], required=True, help="premarket=盘前日报, postmarket=收盘日报")
     parser.add_argument("--force-run", action="store_true", help="跳过交易日与美东小时门控强制运行")
+    parser.add_argument("--allow-duplicate", action="store_true", help="允许在同一交易时段重复发送相同主题邮件")
     parser.add_argument("--check-ny-hour", type=int, default=None, help="仅当美东当前小时匹配时执行（用于兼容夏令时/冬令时双cron）")
     args = parser.parse_args()
 
@@ -773,6 +815,12 @@ def main() -> int:
                 now_ny.strftime("%Y-%m-%d %H:%M %Z"),
             )
             return 0
+        if args.edition == "postmarket" and (7 <= now_ny.hour < 16):
+            logger.warning(
+                "Skipping stale delayed postmarket run: current NY time %s is outside 16:00-06:59 ET window.",
+                now_ny.strftime("%Y-%m-%d %H:%M %Z"),
+            )
+            return 0
         if not is_us_trading_day(session_date):
             logger.info("Skipping run: %s is not a NYSE trading session.", ny_date_str)
             return 0
@@ -780,6 +828,12 @@ def main() -> int:
     edition_cn = "盘前日报" if args.edition == "premarket" else "收盘日报"
     edition_icon = "🌅" if args.edition == "premarket" else "🌙"
     sub_desc = "北京冬令时 21:00 / 夏令时 20:00（美东 08:00）· 盘前行情 + 全市场板块异动与情报" if args.edition == "premarket" else "收盘后 2 小时（美东 18:00）· 盘中复盘 + 盘后异动 + 全市场板块资金雷达"
+    subject = f"{edition_icon} {edition_cn} | 美股板块异动雷达 · QQQ · 半导体(SOXL/SOXS) · 金矿(GDXU/GDXD) - {ny_date_str}"
+    anchor_hour_ny = 4 if args.edition == "premarket" else 16
+    min_sent_utc = dt.datetime.combine(session_date, dt.time(anchor_hour_ny, 0), tzinfo=NY_TZ).astimezone(dt.timezone.utc)
+
+    if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
+        return 0
 
     logger.info("Starting %s (%s)...", edition_cn, ny_date_str)
     data_tables_md, llm_context = build_data_markdown(args.edition, now_ny)
@@ -803,8 +857,9 @@ def main() -> int:
 
     cfg = get_config()
     sender = EmailSender(cfg)
-    subject = f"{edition_icon} {edition_cn} | 美股板块异动雷达 · QQQ · 半导体(SOXL/SOXS) · 金矿(GDXU/GDXD) - {ny_date_str}"
     if sender._is_email_configured():
+        if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
+            return 0
         ok = sender.send_to_email(content=full_report_md, subject=subject)
         if not ok:
             logger.error("Failed to send %s email!", edition_cn)
