@@ -8,12 +8,18 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import email.utils
+import io
+import json
 import logging
+import math
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
@@ -112,6 +118,17 @@ GOLD_MINER_WEIGHTS: List[Tuple[str, str]] = [
     ("NEM", "纽蒙特矿业(GDX第一权重)"),
     ("AEM", "伊格尔矿业(GDX第二权重)"),
     ("WPM", "惠顿贵金属(GDX第三权重)"),
+]
+
+# 6. 作战室盘中买点复盘扩展主线标的（存储芯片 / 定制芯片 / 乳清消费 / 现货黄金ETF）
+WAR_ROOM_EXTRA_TICKERS: List[Tuple[str, str, str, str]] = [
+    ("GLD", "SPDR黄金ETF", "黄金与金矿", "SPY"),
+    ("MRVL", "迈威尔科技(定制芯片/光互连)", "半导体", "SOXX"),
+    ("SNDK", "闪迪(NAND/企业SSD)", "存储芯片", "SOXX"),
+    ("WDC", "西部数据(存储)", "存储芯片", "SOXX"),
+    ("STX", "希捷科技(大容量存储)", "存储芯片", "SOXX"),
+    ("BRBR", "BellRing(蛋白粉/乳清下游)", "乳清消费", "SPY"),
+    ("SMPL", "Simply Good(高蛋白消费)", "乳清消费", "SPY"),
 ]
 
 
@@ -256,6 +273,35 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
 
         recent10_high = round(float(hist_d["High"].tail(10).max()), 2)
         recent10_low = round(float(hist_d["Low"].tail(10).min()), 2)
+        ma60 = round(float(closes.tail(60).mean()), 2) if len(closes) >= 60 else None
+
+        # Wilder ATR(14)、20日年化实现波动率与 Kaufman 20日趋势效率比 (Efficiency Ratio，识别杠杆ETF震荡磨损期)
+        atr14: Optional[float] = None
+        if len(hist_d) >= 15:
+            h_arr = [float(x) for x in hist_d["High"].tolist()]
+            l_arr = [float(x) for x in hist_d["Low"].tolist()]
+            c_arr = [float(x) for x in closes.tolist()]
+            trs = [
+                max(h_arr[i] - l_arr[i], abs(h_arr[i] - c_arr[i - 1]), abs(l_arr[i] - c_arr[i - 1]))
+                for i in range(1, len(c_arr))
+            ]
+            atr_v = sum(trs[:14]) / 14.0
+            for tv in trs[14:]:
+                atr_v = (atr_v * 13.0 + tv) / 14.0
+            atr14 = round(atr_v, 3)
+
+        ann_vol_20d: Optional[float] = None
+        er_20d: Optional[float] = None
+        if len(closes) >= 21:
+            c21 = [float(x) for x in closes.tail(21).tolist()]
+            rets20 = [c21[i] / c21[i - 1] - 1.0 for i in range(1, len(c21)) if c21[i - 1] > 0]
+            if len(rets20) >= 10:
+                m_r = sum(rets20) / len(rets20)
+                var_r = sum((r - m_r) ** 2 for r in rets20) / max(len(rets20) - 1, 1)
+                ann_vol_20d = round(math.sqrt(var_r) * math.sqrt(252) * 100.0, 1)
+            path_sum = sum(abs(c21[i] - c21[i - 1]) for i in range(1, len(c21)))
+            if path_sum > 0:
+                er_20d = round(abs(c21[-1] - c21[0]) / path_sum, 2)
 
         out.update(
             {
@@ -274,7 +320,11 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
                 "ma5": ma5,
                 "ma10": ma10,
                 "ma20": ma20,
+                "ma60": ma60,
                 "rsi14": rsi14,
+                "atr14": atr14,
+                "ann_vol_20d": ann_vol_20d,
+                "er_20d": er_20d,
                 "recent10_high": recent10_high,
                 "recent10_low": recent10_low,
             }
@@ -328,6 +378,58 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
                         "post_time": post_bars.index[-1].strftime("%H:%M ET"),
                     }
                 )
+
+            # 保存收盘日报专用的当日常规时段 5 分钟 VWAP 与量比序列（供《昨夜未盯盘买点复盘》使用）
+            if edition == "postmarket" and not intra_bars.empty:
+                prior_intra = hist_5m[
+                    (hist_5m.index.date < latest_session_date)
+                    & (hist_5m.index.time >= dt.time(9, 35))
+                    & (hist_5m.index.time < dt.time(15, 55))
+                ]
+                prior_vols = sorted(float(v) for v in prior_intra["Volume"].tolist() if pd.notna(v) and float(v) > 0)
+                base_5m_vol = prior_vols[len(prior_vols) // 2] if prior_vols else 0.0
+
+                cum_v = 0.0
+                cum_pv = 0.0
+                run_high = -1.0
+                run_low = 1e18
+                bars_5m_list: List[Dict[str, Any]] = []
+                for ts_idx, brow in intra_bars.iterrows():
+                    bo = float(brow["Open"])
+                    bh = float(brow["High"])
+                    bl = float(brow["Low"])
+                    bc = float(brow["Close"])
+                    bv = float(brow["Volume"]) if pd.notna(brow["Volume"]) else 0.0
+                    if min(bo, bh, bl, bc) <= 0:
+                        continue
+                    typ = (bh + bl + bc) / 3.0
+                    cum_v += max(bv, 0.0)
+                    cum_pv += typ * max(bv, 0.0)
+                    vwap = (cum_pv / cum_v) if cum_v > 0 else typ
+                    run_high = max(run_high, bh)
+                    run_low = min(run_low, bl)
+                    eff_base = base_5m_vol if base_5m_vol > 0 else max(bv, 1.0)
+                    vr_5m = round(bv / eff_base, 2) if bv > 0 else 1.0
+                    ts_bj_str = ts_idx.astimezone(BJ_TZ).strftime("%m-%d %H:%M")
+                    bars_5m_list.append(
+                        {
+                            "ts_et": ts_idx.strftime("%Y-%m-%d %H:%M"),
+                            "hm_et": ts_idx.strftime("%H:%M"),
+                            "ts_bj": ts_bj_str,
+                            "open": round(bo, 3),
+                            "high": round(bh, 3),
+                            "low": round(bl, 3),
+                            "close": round(bc, 3),
+                            "volume": bv,
+                            "vwap": round(vwap, 3),
+                            "ret_pct": round(((bc / prev_close) - 1.0) * 100.0, 2) if prev_close > 0 else 0.0,
+                            "running_low": round(run_low, 3),
+                            "low_ret_pct": round(((run_low / prev_close) - 1.0) * 100.0, 2) if prev_close > 0 else 0.0,
+                            "drop_from_high_pct": round(((run_low / run_high) - 1.0) * 100.0, 2) if run_high > 0 else 0.0,
+                            "vol_ratio": vr_5m,
+                        }
+                    )
+                out["_intra_5m"] = bars_5m_list
 
         parsed_news: List[Dict[str, str]] = []
         if fetch_news:
@@ -410,6 +512,483 @@ def classify_sector_flow_signal(
     return "⚪ 中性跟随"
 
 
+class _CboeFlightParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_script = False
+        self.chunks: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag == "script":
+            self.in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self.in_script = False
+
+    def handle_data(self, text: str) -> None:
+        prefix = "self.__next_f.push("
+        if self.in_script and text.startswith(prefix):
+            try:
+                args = json.loads(text[len(prefix) :].rstrip(";")[:-1])
+                if len(args) > 1 and args[0] == 1 and isinstance(args[1], str):
+                    self.chunks.append(args[1])
+            except Exception:
+                pass
+
+
+def fetch_war_room_panic_thermometer(vix_fallback: Optional[float] = None) -> Dict[str, Any]:
+    """拉取作战室期权与波动率恐慌温度计：Cboe VIX / VIX3M 期限倒挂比 / VXN / Equity Put-Call / SqueezeMetrics DIX & GEX"""
+    hdrs = {"User-Agent": "Mozilla/5.0 InvestmentWarRoom/2.0"}
+    out: Dict[str, Any] = {
+        "vix": vix_fallback,
+        "vix3m": None,
+        "vxn": None,
+        "term_ratio": None,
+        "pc_equity": None,
+        "pc_index": None,
+        "dix": None,
+        "spx_gex_m": None,
+        "obs_date": None,
+    }
+    for key, ticker in [("vix", "VIX"), ("vix3m", "VIX3M"), ("vxn", "VXN")]:
+        try:
+            r = requests.get(f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{ticker}_History.csv", timeout=10, headers=hdrs)
+            if r.ok:
+                rows = list(csv.DictReader(io.StringIO(r.text)))
+                if rows:
+                    last = rows[-1]
+                    val = float(last["CLOSE"])
+                    if val > 0:
+                        out[key] = round(val, 2)
+                        if key == "vix":
+                            out["obs_date"] = dt.datetime.strptime(last["DATE"].strip(), "%m/%d/%Y").date().isoformat()
+        except Exception:
+            pass
+
+    if out["vix"] and out["vix3m"] and out["vix3m"] > 0:
+        out["term_ratio"] = round(out["vix"] / out["vix3m"], 3)
+
+    try:
+        r_pc = requests.get("https://www.cboe.com/markets/us/options/market-statistics/daily/", timeout=10, headers=hdrs)
+        if r_pc.ok:
+            parser = _CboeFlightParser()
+            parser.feed(r_pc.text)
+            found: List[Dict[str, Any]] = []
+
+            def _visit(v: Any) -> None:
+                if isinstance(v, dict):
+                    if "selectedDate" in v and "optionsData" in v:
+                        found.append(v)
+                    for ch in v.values():
+                        _visit(ch)
+                elif isinstance(v, list):
+                    for ch in v:
+                        _visit(ch)
+
+            for line in "".join(parser.chunks).splitlines():
+                if "selectedDate" in line and ":" in line:
+                    try:
+                        _visit(json.loads(line.split(":", 1)[1]))
+                    except Exception:
+                        pass
+            if len(found) == 1:
+                ratios = {x["name"]: float(x["value"]) for x in found[0]["optionsData"]["ratios"]}
+                if "EQUITY PUT/CALL RATIO" in ratios:
+                    out["pc_equity"] = round(ratios["EQUITY PUT/CALL RATIO"], 2)
+                if "INDEX PUT/CALL RATIO" in ratios:
+                    out["pc_index"] = round(ratios["INDEX PUT/CALL RATIO"], 2)
+    except Exception:
+        pass
+
+    try:
+        r_dix = requests.get("https://squeezemetrics.com/monitor/static/DIX.csv", timeout=10, headers=hdrs)
+        if r_dix.ok:
+            d_rows = list(csv.DictReader(io.StringIO(r_dix.text)))
+            if d_rows:
+                last_d = d_rows[-1]
+                out["dix"] = round(float(last_d["dix"]) * 100.0, 1)
+                out["spx_gex_m"] = round(float(last_d["gex"]) / 1e6, 0)
+    except Exception:
+        pass
+
+    clues: List[str] = []
+    vix, term, vxn, pce, dix = out["vix"], out["term_ratio"], out["vxn"], out["pc_equity"], out["dix"]
+    if vix and vix >= 30:
+        clues.append(f"VIX 突破恐慌线({vix:.2f}≥30)")
+    if term and term >= 1.0:
+        clues.append(f"VIX/VIX3M 期限结构倒挂({term:.2f}≥1.00，近端极度恐慌)")
+    elif term and term >= 0.96:
+        clues.append(f"VIX/VIX3M 逼近倒挂临界({term:.2f})")
+    if vxn and vxn >= 31:
+        clues.append(f"纳指波动率 VXN 显著高企({vxn:.2f})")
+    if pce and pce >= 0.80:
+        clues.append(f"Cboe 个股 Put/Call 看跌保护拥挤({pce:.2f}≥0.80)")
+    if dix and dix >= 45.0:
+        clues.append(f"暗池 DIX 买盘吸筹活跃({dix:.1f}%≥45%)")
+
+    hard_cnt = sum([bool(vix and vix >= 28), bool(term and term >= 1.0), bool(pce and pce >= 0.80)])
+    if hard_cnt >= 2:
+        badge = "🟢 恐慌高赔率窗口（期权保护极度拥挤，关注盘中急杀收回 VWAP 右侧低吸）"
+    elif hard_cnt == 1 or (vix and vix >= 22) or (vxn and vxn >= 29):
+        badge = "🟡 波动抬升观察区（隐含波动率抬升但尚未全面出清，忌重仓死扛3X杠杆，只做急杀承接）"
+    elif vix and vix <= 14.5 and (pce and pce <= 0.55):
+        badge = "🔴 乐观过热警惕区（VIX 与 Put/Call 极低，追高 3X 杠杆性价比偏低）"
+    else:
+        badge = "⚪ 常态交易区间（未处极端恐慌，以板块与主线相对强弱择优为主）"
+
+    out["badge"] = badge
+    out["clues"] = clues
+    return out
+
+
+def build_leveraged_atr_markdown(snap_by_sym: Dict[str, Dict[str, Any]]) -> str:
+    """生成 3X 杠杆工具波动磨损预警与底层 1.5x ATR 技术防守仓位表（按单笔承受总资金 1% 风险换算）"""
+    pairs = [
+        ("SOXL", "3倍做多半导体", "SOXX", 3.0, "LONG"),
+        ("SOXS", "3倍做空半导体", "SOXX", 3.0, "SHORT"),
+        ("GDXU", "3倍做多金矿", "GDX", 3.0, "LONG"),
+        ("GDXD", "3倍做空金矿", "GDX", 3.0, "SHORT"),
+    ]
+    rows_md = [
+        "### 🛡️ 3倍杠杆工具波动磨损灯 & 底层 1.5×ATR 技术防守位（按单笔 1% 总资金风险预算）",
+        "| 杠杆代码 | 收盘价 | 底层锚点 | 20D趋势效率 / 年化波动 | 磨损环境定性 | 底层 1.5×ATR 防守位 | 映射3X参考止损 | 单笔1%风险建议仓位上限 |",
+        "| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |",
+    ]
+    for l_sym, l_name, u_sym, lev, direction in pairs:
+        ls = snap_by_sym.get(l_sym) or {}
+        us = snap_by_sym.get(u_sym) or {}
+        if not ls.get("ok") or not us.get("ok"):
+            continue
+        l_px = float(ls["reg_close"])
+        u_px = float(us["reg_close"])
+        u_atr = float(us.get("atr14") or (u_px * 0.02))
+        er = us.get("er_20d")
+        u_vol = us.get("ann_vol_20d") or 25.0
+
+        if er is not None and er < 0.20 and u_vol >= 26.0:
+            drag_str = "🔴 **震荡绞肉期**（磨损剧烈·忌隔夜死拿）"
+        elif er is not None and er >= 0.35:
+            drag_str = "🟢 **单边顺风期**（趋势清晰·可拿小波段）"
+        else:
+            drag_str = "🟡 **温和震荡期**（仅逢支撑分批试仓）"
+
+        u_stop_pct = 1.5 * (u_atr / u_px) if u_px > 0 else 0.03
+        u_stop_px = round(u_px * (1.0 - u_stop_pct if direction == "LONG" else 1.0 + u_stop_pct), 2)
+        l_stop_pct = min(0.45, max(0.03, u_stop_pct * lev))
+        l_stop_px = round(l_px * (1.0 - l_stop_pct), 2)
+        max_pos_pct = round(min(35.0, (1.0 / (l_stop_pct * 100.0)) * 100.0), 1)
+        er_str = f"ER `{er:.2f}` / `{u_vol:.0f}%`" if er is not None else f"— / `{u_vol:.0f}%`"
+        rows_md.append(
+            f"| **`{l_sym}`** ({l_name}) | **{l_px:.2f}** | `{u_sym}` ({u_px:.2f}) | {er_str} | {drag_str} | "
+            f"`{u_sym}` {'跌破' if direction == 'LONG' else '突破'} **{u_stop_px:.2f}** (-{u_stop_pct*100:.1f}%) | "
+            f"**{l_stop_px:.2f}** (-{l_stop_pct*100:.1f}%) | **≤ {max_pos_pct:.1f}% 总仓位** |"
+        )
+    return "\n".join(rows_md)
+
+
+def build_intraday_buypoints_markdown(
+    snap_by_sym: Dict[str, Dict[str, Any]],
+    panic_info: Dict[str, Any],
+) -> str:
+    """
+    作战室夜间美股黑匣子：回溯当日常规时段 (09:30–16:00 ET) 5分钟 VWAP + 相对强弱差，
+    识别未盯盘时段出现的多维数据共振买点，并用 16:00 收盘（及盘后最新价）诚实定性真假突破。
+    """
+    # (symbol, label, pillar, benchmark, leveraged_exec)
+    targets: List[Tuple[str, str, str, str, str]] = [
+        ("QQQ", "纳指100 ETF", "纳指核心", "SPY", "QQQ"),
+        ("SOXX", "半导体ETF", "半导体", "SPY", "SOXL"),
+        ("NVDA", "英伟达", "半导体", "SOXX", "NVDA"),
+        ("AMD", "超威半导体", "半导体", "SOXX", "AMD"),
+        ("AVGO", "博通", "半导体", "SOXX", "AVGO"),
+        ("MRVL", "迈威尔科技", "半导体", "SOXX", "MRVL"),
+        ("TSM", "台积电", "半导体", "SOXX", "TSM"),
+        ("AMAT", "应用材料", "半导体", "SOXX", "AMAT"),
+        ("MU", "美光科技", "存储芯片", "SOXX", "MU"),
+        ("SNDK", "闪迪", "存储芯片", "SOXX", "SNDK"),
+        ("WDC", "西部数据", "存储芯片", "SOXX", "WDC"),
+        ("STX", "希捷科技", "存储芯片", "SOXX", "STX"),
+        ("GDX", "金矿ETF", "黄金与金矿", "GLD", "GDXU"),
+        ("NEM", "纽蒙特矿业", "黄金与金矿", "GDX", "NEM"),
+        ("AEM", "伊格尔矿业", "黄金与金矿", "GDX", "AEM"),
+        ("BRBR", "BellRing乳清蛋白", "乳清消费", "SPY", "BRBR"),
+        ("SMPL", "Simply Good高蛋白", "乳清消费", "SPY", "SMPL"),
+    ]
+
+    ts_maps: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for sym, snap in snap_by_sym.items():
+        bars = snap.get("_intra_5m") or []
+        if bars:
+            ts_maps[sym] = {b["ts_et"]: b for b in bars}
+
+    vix_lvl = panic_info.get("vix")
+    vxn_lvl = panic_info.get("vxn")
+    candidates: List[Dict[str, Any]] = []
+    cooldowns: Dict[Tuple[str, str], int] = {}
+
+    for sym, cn_name, pillar, bench_sym, exec_sym in targets:
+        snap = snap_by_sym.get(sym) or {}
+        s_bars = snap.get("_intra_5m") or []
+        if len(s_bars) < 16:
+            continue
+        if bench_sym not in ts_maps:
+            bench_sym = "SPY"
+
+        rsi14 = snap.get("rsi14")
+        ma20 = snap.get("ma20")
+        prev_c = snap.get("prev_close") or s_bars[0]["open"]
+        ma20_gap = ((prev_c / ma20) - 1.0) * 100.0 if (ma20 and ma20 > 0) else None
+        near_daily_sup = (
+            (ma20_gap is not None and -3.2 <= ma20_gap <= 2.2)
+            or (rsi14 is not None and rsi14 <= 40.0)
+        )
+
+        for i in range(6, len(s_bars) - 2):
+            b = s_bars[i]
+            prev_b = s_bars[i - 1]
+            hm = b["hm_et"]
+            if hm < "10:00" or hm > "15:25":
+                continue
+
+            bench_b = (ts_maps.get(bench_sym) or {}).get(b["ts_et"])
+            bench_ret = bench_b["ret_pct"] if bench_b else 0.0
+            rs_spread = round(b["ret_pct"] - bench_ret, 2)
+
+            bench_b6 = (ts_maps.get(bench_sym) or {}).get(s_bars[i - 6]["ts_et"])
+            rs_6 = (s_bars[i - 6]["ret_pct"] - bench_b6["ret_pct"]) if bench_b6 else rs_spread
+            rs_delta_30m = round(rs_spread - rs_6, 2)
+
+            # 1) 恐慌急杀放量收回 VWAP
+            k1 = (sym, "WASHOUT")
+            below_cnt = sum(1 for x in s_bars[max(0, i - 6) : i] if x["close"] < x["vwap"])
+            rebound_pct = ((b["close"] / b["running_low"]) - 1.0) * 100.0 if b["running_low"] > 0 else 0.0
+            if (
+                i - cooldowns.get(k1, -99) >= 18
+                and (b["low_ret_pct"] <= -1.4 or b["drop_from_high_pct"] <= -1.8)
+                and below_cnt >= 3
+                and prev_b["close"] <= prev_b["vwap"]
+                and b["close"] > b["vwap"]
+                and b["close"] > b["open"]
+                and b["vol_ratio"] >= 1.20
+                and 0.35 <= rebound_pct <= 3.8
+            ):
+                cooldowns[k1] = i
+                tags = []
+                if vxn_lvl and vxn_lvl >= 27 and pillar in ("半导体", "存储芯片"):
+                    tags.append(f"VXN高波({vxn_lvl:.1f})")
+                elif vix_lvl and vix_lvl >= 22:
+                    tags.append(f"VIX抬升({vix_lvl:.1f})")
+                if near_daily_sup:
+                    tags.append("叠加日线支撑/超跌")
+                tag_str = f"（{' · '.join(tags)}）" if tags else ""
+                sc = 66.0 + min(18.0, b["vol_ratio"] * 5.0) + (8.0 if near_daily_sup else 0.0) + min(10.0, abs(b["drop_from_high_pct"]) * 2.0)
+                candidates.append(
+                    _evaluate_intraday_candidate(
+                        sym, cn_name, pillar, bench_sym, exec_sym, i, s_bars, ts_maps.get(exec_sym) or {},
+                        "恐慌急杀承接", b["running_low"], sc, snap.get("post_price"),
+                        f"`{sym}` 盘中急杀至 {b['running_low']:.2f}（日内回撤 {b['drop_from_high_pct']:.1f}%）后，放量 {b['vol_ratio']:.1f}x 阳线重新站回日内 VWAP({b['vwap']:.2f}){tag_str}",
+                    )
+                )
+
+            # 2) 相对强弱领涨确认 (RS Reversal)
+            k2 = (sym, "RS")
+            if sym != "QQQ" and i - cooldowns.get(k2, -99) >= 18:
+                hi6 = max(x["close"] for x in s_bars[i - 6 : i])
+                sibs = [
+                    s2 for s2, _, p2, b2, _ in targets
+                    if s2 != sym and p2 == pillar and b2 == bench_sym
+                    and ((ts_maps.get(s2) or {}).get(b["ts_et"]) or {}).get("ret_pct", -99) - bench_ret >= 0.7
+                ]
+                if (
+                    bench_ret <= 0.45
+                    and b["close"] > b["vwap"]
+                    and b["close"] > b["open"]
+                    and b["close"] > hi6
+                    and rs_spread >= 1.25
+                    and rs_delta_30m >= 0.75
+                    and b["vol_ratio"] >= 1.15
+                ):
+                    cooldowns[k2] = i
+                    sib_txt = f"，且同板块 `{'/'.join(sibs[:2])}` 同步走强共振" if sibs else ""
+                    stop_ref = min(x["low"] for x in s_bars[max(0, i - 4) : i + 1])
+                    sc = 68.0 + min(18.0, rs_spread * 4.5) + min(10.0, b["vol_ratio"] * 4.0) + (8.0 if sibs else 0.0)
+                    candidates.append(
+                        _evaluate_intraday_candidate(
+                            sym, cn_name, pillar, bench_sym, exec_sym, i, s_bars, ts_maps.get(exec_sym) or {},
+                            "相对强弱领涨确认", stop_ref, sc, snap.get("post_price"),
+                            f"基准 `{bench_sym}` 偏弱({bench_ret:+.2f}%)时，`{sym}` 拒绝跟跌并站稳 VWAP({b['vwap']:.2f})上方，相对 `{bench_sym}` 强弱差 30 分钟内拉大至 {rs_spread:+.2f}%（量比 {b['vol_ratio']:.1f}x）{sib_txt}",
+                        )
+                    )
+
+            # 3) 日线支撑 + 盘中二次回踩抬高低点 (Higher Low)
+            k3 = (sym, "HL")
+            if near_daily_sup and hm >= "11:15" and i >= 16 and i - cooldowns.get(k3, -99) >= 20:
+                l1 = min(x["low"] for x in s_bars[:12])
+                l2 = min(x["low"] for x in s_bars[i - 5 : i])
+                mid_pk = max(x["high"] for x in s_bars[8 : i - 2]) if i - 2 > 8 else b["high"]
+                hi4 = max(x["high"] for x in s_bars[i - 4 : i])
+                if (
+                    l1 > 0
+                    and (mid_pk / l1 - 1.0) >= 0.008
+                    and 1.001 <= (l2 / l1) <= 1.012
+                    and b["close"] > b["vwap"]
+                    and b["close"] > hi4
+                    and prev_b["close"] <= hi4
+                ):
+                    cooldowns[k3] = i
+                    sc = 65.0 + (6.0 if b["vol_ratio"] >= 1.1 else 0.0) + max(0.0, rs_spread * 3.0)
+                    candidates.append(
+                        _evaluate_intraday_candidate(
+                            sym, cn_name, pillar, bench_sym, exec_sym, i, s_bars, ts_maps.get(exec_sym) or {},
+                            "日线支撑二次确认", l2, sc, snap.get("post_price"),
+                            f"`{sym}` 处于日线支撑/低RSI区，早盘探底 {l1:.2f} 后，盘中二次回踩 {l2:.2f} 抬高低点(Higher Low)并突破站上 VWAP({b['vwap']:.2f})",
+                        )
+                    )
+
+    # 合并同一标的 15 分钟内叠加触发的多种形态，优选前 6 个代表性窗口
+    candidates.sort(key=lambda x: (x["symbol"], x["ts_et"], -x["score"]))
+    merged: List[Dict[str, Any]] = []
+    for c in candidates:
+        if (
+            merged
+            and merged[-1]["symbol"] == c["symbol"]
+            and abs(
+                (int(c["hm_et"][:2]) * 60 + int(c["hm_et"][3:5]))
+                - (int(merged[-1]["hm_et"][:2]) * 60 + int(merged[-1]["hm_et"][3:5]))
+            ) <= 15
+        ):
+            if c["pattern"] not in merged[-1]["pattern"]:
+                merged[-1]["pattern"] += f" + {c['pattern']}"
+                merged[-1]["score"] += 8.0
+            continue
+        merged.append(c)
+
+    merged.sort(key=lambda x: x["score"], reverse=True)
+    picked: List[Dict[str, Any]] = []
+    seen_s: set = set()
+    for c in merged:
+        if c["symbol"] in seen_s:
+            continue
+        picked.append(c)
+        seen_s.add(c["symbol"])
+        if len(picked) >= 6:
+            break
+    picked.sort(key=lambda x: x["ts_et"])
+
+    md = ["## 六、 昨夜美股盘中买点复盘（未盯盘时段 5m VWAP + 相对强弱黑匣子回放）"]
+    if not picked:
+        spy_bars = (snap_by_sym.get("SPY") or {}).get("_intra_5m") or []
+        spy_note = ""
+        if spy_bars:
+            above_pct = sum(1 for x in spy_bars if x["close"] >= x["vwap"]) / len(spy_bars) * 100.0
+            spy_note = f"（`SPY` 全场 {above_pct:.0f}% 时间位于日内 VWAP 上方）"
+        md.append(
+            f"> **昨夜无合格多维共振买点**{spy_note}：核心标的在下半场未出现满足“急杀放量收回 VWAP”或“逆势强弱背离突破”的标准窗口，不熬夜盯盘未错过高赔率买点。"
+        )
+        return "\n".join(md)
+
+    wins = sum(1 for x in picked if x["tag"] == "WIN")
+    fades = sum(1 for x in picked if x["tag"] == "FADE")
+    fails = sum(1 for x in picked if x["tag"] == "FAIL")
+    md.append(
+        f"> 夜间黑匣子共捕捉到 **{len(picked)} 个**盘中数据共振窗口（收盘确认有效 **{wins}** 个 ｜ 日内有效尾盘回吐 **{fades}** 个 ｜ 诱多破位证伪 **{fails}** 个）：\n"
+    )
+    md.append("| 北京时间 (美东) | 主线 / 标的 | 触发价 (3X映射) | 共振形态 | 至16:00收盘 | 盘中最高 / 最大回撤 | 收盘定性结论 |")
+    md.append("| :--- | :--- | :---: | :--- | :---: | :---: | :--- |")
+    for s in picked:
+        ex_str = f"**{s['entry_px']:.2f}** (`{s['exec_sym']}`@{s['exec_px']:.2f})" if (s["exec_sym"] != s["symbol"] and s["exec_px"]) else f"**{s['entry_px']:.2f}**"
+        md.append(
+            f"| `{s['ts_bj']}` ({s['hm_et']} ET) | {s['pillar']} **`{s['symbol']}`** | {ex_str} | {s['pattern']} | "
+            f"{fmt_pct(s['post_ret'])} | +{s['max_gain']:.2f}% / {s['max_dd']:.2f}% | **{s['label']}** |"
+        )
+    md.append("")
+    for s in picked:
+        md.append(f"- **北京时间 `{s['ts_bj']}`｜`{s['symbol']}` ({s['cn_name']}) · {s['pattern']}【{s['label']}】**")
+        md.append(f"  - **触发依据**：{s['trigger_desc']}。")
+        md.append(f"  - **后续检验**：{s['outcome_desc']}")
+    return "\n".join(md)
+
+
+def _evaluate_intraday_candidate(
+    sym: str,
+    cn_name: str,
+    pillar: str,
+    bench_sym: str,
+    exec_sym: str,
+    idx: int,
+    s_bars: List[Dict[str, Any]],
+    exec_ts_map: Dict[str, Dict[str, Any]],
+    pattern: str,
+    stop_ref: float,
+    score: float,
+    after_hours_px: Optional[float],
+    trigger_desc: str,
+) -> Dict[str, Any]:
+    b = s_bars[idx]
+    entry_px = float(b["close"])
+    ex_b = exec_ts_map.get(b["ts_et"])
+    exec_px = float(ex_b["close"]) if ex_b else None
+    after = s_bars[idx + 1 :]
+    last_b = s_bars[-1]
+    close_px = float(last_b["close"])
+    end_vwap = float(last_b["vwap"])
+
+    post_ret = round(((close_px / entry_px) - 1.0) * 100.0, 2) if after else 0.0
+    max_h = max(float(x["high"]) for x in after) if after else entry_px
+    min_l = min(float(x["low"]) for x in after) if after else entry_px
+    max_gain = round(((max_h / entry_px) - 1.0) * 100.0, 2)
+    max_dd = round(((min_l / entry_px) - 1.0) * 100.0, 2)
+    breached = min_l < stop_ref * 0.9985
+
+    ex_ret_note = ""
+    if exec_px and exec_sym != sym:
+        ex_end = exec_ts_map.get(last_b["ts_et"])
+        if ex_end and exec_px > 0:
+            ex_r = ((float(ex_end["close"]) / exec_px) - 1.0) * 100.0
+            ex_ret_note = f"（对应 `{exec_sym}` 至收盘 `{ex_r:+.2f}%`）"
+
+    ah_note = ""
+    if after_hours_px and close_px > 0:
+        ah_chg = ((after_hours_px / close_px) - 1.0) * 100.0
+        if abs(ah_chg) >= 0.6:
+            ah_note = f"；16:00后盘后最新 {after_hours_px:.2f}（盘后 `{ah_chg:+.2f}%`）"
+
+    if not breached and post_ret >= 0.65 and close_px >= end_vwap * 0.998:
+        tag, label = "WIN", "✅ 真买点 · 收盘确认"
+        out_desc = f"触发后未破防守位 {stop_ref:.2f}，盘中最高冲至 +{max_gain:.2f}%，16:00 收于 {close_px:.2f}（较买点 `{post_ret:+.2f}%`）并稳守日终 VWAP 上方{ex_ret_note}{ah_note}。"
+    elif max_gain >= 1.0 and (post_ret < 0.65 or close_px < end_vwap * 0.998):
+        tag, label = "FADE", "⚠️ 日内有效 · 尾盘回吐"
+        out_desc = f"触发后一度冲高 +{max_gain:.2f}%，但尾盘回吐至 {close_px:.2f}（较买点 `{post_ret:+.2f}%`），仅属日内短线脉冲窗口、非隔夜趋势买点{ah_note}。"
+    elif breached or post_ret <= -0.5:
+        tag, label = "FAIL", "❌ 诱多证伪 · 跌破防守"
+        out_desc = f"触发后反抽仅 +{max_gain:.2f}%，随后跌破盘中防守位 {stop_ref:.2f}（最大回撤 {max_dd:.2f}%，至收盘 `{post_ret:+.2f}%`），弱势盘面单次收回 VWAP 属假突破{ah_note}。"
+    else:
+        tag, label = "FLAT", "➖ 窄幅整理 · 盈亏平衡"
+        out_desc = f"触发后未破防守位 {stop_ref:.2f}，至收盘窄幅波动（最高 +{max_gain:.2f}%，收盘 `{post_ret:+.2f}%`）{ah_note}。"
+
+    return {
+        "symbol": sym,
+        "cn_name": cn_name,
+        "pillar": pillar,
+        "exec_sym": exec_sym,
+        "ts_et": b["ts_et"],
+        "hm_et": b["hm_et"],
+        "ts_bj": b["ts_bj"],
+        "entry_px": entry_px,
+        "exec_px": exec_px,
+        "pattern": pattern,
+        "score": score,
+        "post_ret": post_ret,
+        "max_gain": max_gain,
+        "max_dd": max_dd,
+        "tag": tag,
+        "label": label,
+        "trigger_desc": trigger_desc,
+        "outcome_desc": out_desc,
+    }
+
+
 def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
     """采集全量行情、全市场19大板块异动雷达与新闻，返回 (结构化数据面板 Markdown, 供 LLM 研判的完整上下文)"""
     logger.info("Fetching macro & cross-asset indicators...")
@@ -470,6 +1049,17 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
     logger.info("Fetching Gold Miners top holdings (NEM, AEM, WPM)...")
     miner_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name in GOLD_MINER_WEIGHTS]
 
+    extra_war_room_snaps: List[Tuple[str, str, str, str, Dict[str, Any]]] = []
+    panic_info: Dict[str, Any] = {}
+    if edition == "postmarket":
+        logger.info("Fetching War Room extra four-pillar tickers (GLD, MRVL, SNDK, WDC, STX, BRBR, SMPL) & Cboe Panic Thermometer...")
+        extra_war_room_snaps = [
+            (sym, name, pillar, bench, fetch_symbol_snapshot(sym, edition, fetch_news=False))
+            for sym, name, pillar, bench in WAR_ROOM_EXTRA_TICKERS
+        ]
+        vix_snap = next((s for sym, _, s in macro_snaps if sym == "^VIX" and s.get("ok")), {})
+        panic_info = fetch_war_room_panic_thermometer(vix_fallback=vix_snap.get("reg_close"))
+
     logger.info("Fetching real-time sector RSS news...")
     semi_rss = fetch_google_news_rss("(SOXX OR SOXL OR NVDA OR AMD OR AVGO OR Micron) stock when:1d", max_items=8)
     gold_rss = fetch_google_news_rss("(Gold Miners OR GDX OR GDXU OR Newmont OR gold price) when:1d", max_items=6)
@@ -497,6 +1087,21 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
             post_p = s.get("post_price") or "—"
             post_c = fmt_pct(s.get("post_chg_pct")) if s.get("post_chg_pct") is not None else "—"
             lines.append(f"| {name} | `{sym}` | **{s.get('reg_close')}** | {fmt_pct(s.get('reg_chg_pct'))} | {post_p} | {post_c} | {s.get('rsi14') or 'N/A'} |")
+
+        if panic_info:
+            lines.append("")
+            lines.append(f"> 🌡️ **作战室期权与波动率恐慌温度计**：**{panic_info.get('badge', '')}**  ")
+            p_metrics = [
+                f"`VIX`: **{panic_info.get('vix') or '—'}**",
+                f"`VIX/VIX3M 期限比`: **{panic_info.get('term_ratio') or '—'}** (>1.00倒挂)",
+                f"`VXN(纳指波幅)`: **{panic_info.get('vxn') or '—'}**",
+                f"`Equity Put/Call`: **{panic_info.get('pc_equity') or '—'}** (≥0.80拥挤)",
+                f"`暗池 DIX`: **{str(panic_info['dix']) + '%' if panic_info.get('dix') is not None else '—'}**",
+                f"`SPX GEX`: **{str(int(panic_info['spx_gex_m'])) + 'M' if panic_info.get('spx_gex_m') is not None else '—'}**",
+            ]
+            lines.append("> " + " ｜ ".join(p_metrics))
+            if panic_info.get("clues"):
+                lines.append(f"> ⚠️ **触发线索**：{' ； '.join(panic_info['clues'])}")
 
     lines.append("")
 
@@ -630,6 +1235,29 @@ def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
                 f"| **`{sym}`** | {name} | **{s.get('reg_close')}** | {fmt_pct(s.get('reg_chg_pct'))} | {vr} | {s.get('post_price') or '—'} | {fmt_pct(s.get('post_chg_pct'))} | {s.get('rsi14')} |"
             )
 
+    if edition == "postmarket":
+        snap_lookup: Dict[str, Dict[str, Any]] = {}
+        for sym, _, s in macro_snaps:
+            if s.get("ok"):
+                snap_lookup[sym] = s
+        for sym, _, _, s in core_snaps:
+            if s.get("ok"):
+                snap_lookup[sym] = s
+        for sym, _, _, s in soxx_snaps:
+            if s.get("ok"):
+                snap_lookup[sym] = s
+        for sym, _, s in miner_snaps:
+            if s.get("ok"):
+                snap_lookup[sym] = s
+        for sym, _, _, _, s in extra_war_room_snaps:
+            if s.get("ok"):
+                snap_lookup[sym] = s
+
+        lines.append("")
+        lines.append(build_leveraged_atr_markdown(snap_lookup))
+        lines.append("")
+        lines.append(build_intraday_buypoints_markdown(snap_lookup, panic_info))
+
     data_tables_md = "\n".join(lines)
 
     # 汇总去重新闻供 LLM 提炼（增加板块轮动与领涨异动板块新闻！）
@@ -720,7 +1348,12 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
 - 复盘黄金期货（`GC=F`）、美元/美债与金矿股（`GDX`/`NEM`/`AEM`/`WPM`）表现，给出 `GDXU` / `GDXD` 次日关键位。
 
 ### 📈 五、 QQQ 趋势分水岭与当日重点新闻梳理（含板块异动新闻）
-- 给出 `QQQ` 下一交易日多空分水岭点位，并提炼 6~8 条当日盘中及盘后核心催化新闻（涵盖今日新崛起板块的驱动新闻、半导体、宏观与黄金消息，中译精要并点明映射ETF/个股）。"""
+- 给出 `QQQ` 下一交易日多空分水岭点位，并提炼 6~8 条当日盘中及盘后核心催化新闻（涵盖今日新崛起板块的驱动新闻、半导体、宏观与黄金消息，中译精要并点明映射ETF/个股）。
+
+### ⏱️ 六、 昨夜未盯盘时段盘中买点复盘与期权恐慌/磨损诊断（重点复盘！）
+- 基于数据表中的【作战室期权与波动率恐慌温度计（VIX/VIX3M期限比、VXN、Equity Put/Call、DIX）】、【3倍杠杆工具波动磨损灯 & 底层1.5×ATR防守位】以及【第六节：昨夜美股盘中买点复盘（5m VWAP + 相对强弱黑匣子）】：
+  1. **未盯盘买点成败复盘**：逐一点评昨晚下半场捕捉到的 `✅ 真买点` 为什么能稳守 VWAP 走出来，而 `⚠️ 尾盘回吐` 或 `❌ 诱多证伪` 为什么失败（是受制于大盘/板块逆风、还是高波动震荡绞肉环境？）；如果昨夜无合格买点，明确告诉读者“不熬夜未错过标准机会”。
+  2. **期权情绪与杠杆仓位纪律**：结合当前 VIX/VIX3M 是否倒挂、Put/Call 拥挤度及 `SOXL`/`GDXU` 当前属于“单边顺风期”还是“震荡绞肉期”，给出下一交易日高倍杠杆工具的持仓时间窗口建议与底层 `1.5×ATR` 硬止损纪律。"""
 
     prompt = f"{role_desc}\n\n{sections_req}\n\n---\n以下为实时抓取的市场数据与新闻池：\n\n{llm_context}"
 
@@ -839,11 +1472,12 @@ def main() -> int:
     data_tables_md, llm_context = build_data_markdown(args.edition, now_ny)
     ai_analysis_md = call_llm_analysis(args.edition, ny_date_str, llm_context)
 
+    extra_scope = " ｜ 昨夜未盯盘 5m 买点复盘 ｜ 期权恐慌温度计 & 3X 磨损防守位" if args.edition == "postmarket" else ""
     header_md = (
         f"# {edition_icon} 美股{edition_cn}（{ny_date_str}）\n\n"
         f"> **报告版本**：**{edition_cn}**（{sub_desc}）  \n"
         f"> **生成时间**：美东 `{now_ny.strftime('%Y-%m-%d %H:%M %Z')}` ｜ 北京 `{now_bj.strftime('%Y-%m-%d %H:%M')}`  \n"
-        f"> **覆盖范围**：全市场 19 大行业/热门赛道资金异动雷达 ｜ `QQQ` ｜ 半导体 `SOXX`/`SOXL`/`SOXS` 及十大权重 ｜ 金矿 `GDXU`/`GDXD`\n\n"
+        f"> **覆盖范围**：全市场 19 大行业/热门赛道资金异动雷达 ｜ `QQQ` ｜ 半导体 `SOXX`/`SOXL`/`SOXS` 及十大权重 ｜ 金矿 `GDXU`/`GDXD`{extra_scope}\n\n"
         f"---\n\n"
     )
 
