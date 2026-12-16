@@ -2,13 +2,18 @@ name: 🇨🇳 A股收盘日报 (北京时间 15:15)
 
 on:
   schedule:
-    - cron: '15 7 * * 1-5'   # 周一至周五 UTC 07:15 = 北京时间 15:15
+    - cron: '15 7 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
-        description: '强制立即运行（跳过交易日检查）'
+        description: '手动强制立即运行（跳过日期与时段检查）'
         required: false
         default: true
+        type: boolean
+      allow_duplicate:
+        description: '允许重复发送当期已收到的邮件'
+        required: false
+        default: false
         type: boolean
 
 concurrency:
@@ -27,12 +32,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WF_FILE: 03-cn-close-daily.yml
           EVENT_SCHEDULE: ${{ github.event.schedule }}
+          FORCE_RUN: ${{ inputs.force_run }}
         run: |
           python - <<'PY'
           import datetime as dt, json, os, urllib.request
           event = os.environ.get("GITHUB_EVENT_NAME", "")
+          force_run = os.environ.get("FORCE_RUN", "").lower() == "true"
           out_path = os.environ["GITHUB_OUTPUT"]
-          if event != "schedule":
+          if event == "workflow_dispatch" and force_run:
               with open(out_path, "a") as f:
                   f.write("skip=false\n")
               raise SystemExit(0)
@@ -55,8 +62,8 @@ jobs:
                   if r.get("conclusion") == "success" and r.get("created_at"):
                       cdt = dt.datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
                       age_h = (now - cdt).total_seconds() / 3600.0
-                      if age_h <= 14.0:
-                          print(f"Already succeeded {age_h:.2f}h ago (run {r.get('id')}); skipping delayed duplicate schedule.")
+                      if age_h <= 9.0:
+                          print(f"Already succeeded {age_h:.2f}h ago (run {r.get('id')}); skipping duplicate trigger.")
                           skip = True
                           break
           except Exception as exc:
@@ -114,13 +121,16 @@ jobs:
           if [ -n "$LITELLM_CONFIG_YAML" ]; then
             echo "$LITELLM_CONFIG_YAML" > ./litellm_config.yaml
           fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_run }}" != "false" ]; then
-            python run_cn_report.py --force-run
-          else
-            python run_cn_report.py
+          EXTRA_ARGS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_run }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --force-run"
           fi
+          if [ "${{ inputs.allow_duplicate }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --allow-duplicate"
+          fi
+          python run_cn_report.py $EXTRA_ARGS
 
-      - name: 归档A股报告产物
+      - name: 归档报告产物
         uses: actions/upload-artifact@v6
         if: always() && steps.dedup.outputs.skip != 'true'
         with:
