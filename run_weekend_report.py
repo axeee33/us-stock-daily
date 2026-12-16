@@ -384,17 +384,66 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
     raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
 
 
+def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
+    """检查 Gmail 收件箱是否已在周一早间收到相同主题早报，彻底杜绝重复发信（异常时自动放行确保必达）"""
+    sender_addr = (os.getenv("EMAIL_SENDER") or "").strip()
+    sender_pwd = (os.getenv("EMAIL_PASSWORD") or "").strip()
+    if not sender_addr or not sender_pwd or "@gmail.com" not in sender_addr.lower():
+        return False
+    try:
+        import email as py_email
+        import email.header as py_hdr
+        import imaplib
+
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=12) as imap:
+            imap.login(sender_addr, sender_pwd)
+            imap.select("INBOX", readonly=True)
+            typ, data = imap.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                return False
+            for mid in reversed(data[0].split()[-35:]):
+                _, msg_data = imap.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (DATE SUBJECT)])")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                msg = py_email.message_from_bytes(msg_data[0][1])
+                parts = py_hdr.decode_header(msg.get("Subject", ""))
+                decoded_subj = "".join(
+                    (p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else str(p))
+                    for p, enc in parts
+                ).strip()
+                if decoded_subj != subject.strip():
+                    continue
+                date_hdr = (msg.get("Date") or "").strip()
+                if date_hdr:
+                    sent_dt = email.utils.parsedate_to_datetime(date_hdr).astimezone(dt.timezone.utc)
+                    if sent_dt < min_sent_utc:
+                        continue
+                logger.info("Gmail Dedup: '%s' already delivered (Date: %s). Skipping duplicate.", subject, date_hdr)
+                return True
+    except Exception as exc:
+        logger.warning("Gmail IMAP dedup check skipped (fail-open to guarantee delivery): %s", exc)
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Monday Morning Weekend Financial News Briefing (07:00 CST)")
     parser.add_argument("--force-run", action="store_true", help="跳过周一日期检查强制运行")
+    parser.add_argument("--allow-duplicate", action="store_true", help="允许在同一周一重复发送早报")
     args = parser.parse_args()
 
     now_bj = dt.datetime.now(BJ_TZ)
     now_ny = dt.datetime.now(NY_TZ)
     bj_date_str = now_bj.strftime("%Y-%m-%d")
 
-    if not args.force_run and now_bj.weekday() != 0:
-        logger.info("Skipping weekend briefing: today in Beijing (%s) is not Monday.", bj_date_str)
+    if not args.force_run:
+        if now_bj.weekday() != 0 or not (6 <= now_bj.hour < 14):
+            logger.info("Skipping weekend briefing: current BJ time (%s) is outside Monday 06:00-13:59 window.", now_bj.strftime("%Y-%m-%d %H:%M"))
+            return 0
+
+    subject = f"🗞️ 周一早报 | 周末中美重磅要闻 · 今日A股板块催化 · 美股半导体与黄金前瞻 - {bj_date_str}"
+    min_sent_utc = dt.datetime.combine(now_bj.date(), dt.time(6, 0), tzinfo=BJ_TZ).astimezone(dt.timezone.utc)
+
+    if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
         return 0
 
     logger.info("Starting 周一早间周末要闻早报 (%s)...", bj_date_str)
@@ -418,8 +467,9 @@ def main() -> int:
 
     cfg = get_config()
     sender = EmailSender(cfg)
-    subject = f"🗞️ 周一早报 | 周末中美重磅要闻 · 今日A股板块催化 · 美股半导体与黄金前瞻 - {bj_date_str}"
     if sender._is_email_configured():
+        if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
+            return 0
         ok = sender.send_to_email(content=full_report_md, subject=subject)
         if not ok:
             logger.error("Failed to send weekend briefing email!")
