@@ -525,9 +525,51 @@ def call_cn_llm_analysis(date_str: str, llm_context: str) -> str:
     raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
 
 
+def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
+    """检查 Gmail 收件箱是否已在当日 15:00 收盘后收到相同主题日报，彻底杜绝重复发信（异常时自动放行确保必达）"""
+    sender_addr = (os.getenv("EMAIL_SENDER") or "").strip()
+    sender_pwd = (os.getenv("EMAIL_PASSWORD") or "").strip()
+    if not sender_addr or not sender_pwd or "@gmail.com" not in sender_addr.lower():
+        return False
+    try:
+        import email as py_email
+        import email.header as py_hdr
+        import imaplib
+
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=12) as imap:
+            imap.login(sender_addr, sender_pwd)
+            imap.select("INBOX", readonly=True)
+            typ, data = imap.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                return False
+            for mid in reversed(data[0].split()[-35:]):
+                _, msg_data = imap.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (DATE SUBJECT)])")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                msg = py_email.message_from_bytes(msg_data[0][1])
+                parts = py_hdr.decode_header(msg.get("Subject", ""))
+                decoded_subj = "".join(
+                    (p.decode(enc or "utf-8", errors="replace") if isinstance(p, bytes) else str(p))
+                    for p, enc in parts
+                ).strip()
+                if decoded_subj != subject.strip():
+                    continue
+                date_hdr = (msg.get("Date") or "").strip()
+                if date_hdr:
+                    sent_dt = email.utils.parsedate_to_datetime(date_hdr).astimezone(dt.timezone.utc)
+                    if sent_dt < min_sent_utc:
+                        continue
+                logger.info("Gmail Dedup: '%s' already delivered after 15:00 close (Date: %s). Skipping duplicate.", subject, date_hdr)
+                return True
+    except Exception as exc:
+        logger.warning("Gmail IMAP dedup check skipped (fail-open to guarantee delivery): %s", exc)
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="A-Share Closing Daily Report (15:15 CST)")
-    parser.add_argument("--force-run", action="store_true", help="跳过交易日检查强制运行")
+    parser.add_argument("--force-run", action="store_true", help="跳过交易日与收盘时段检查强制运行")
+    parser.add_argument("--allow-duplicate", action="store_true", help="允许在同一交易日重复发送邮件")
     args = parser.parse_args()
 
     now_bj = dt.datetime.now(BJ_TZ)
@@ -538,8 +580,22 @@ def main() -> int:
         session_date = now_bj.date()
     bj_date_str = session_date.strftime("%Y-%m-%d")
 
-    if not args.force_run and not is_cn_trading_day(session_date):
-        logger.info("Skipping run: %s is not an A-share (XSHG) trading day.", bj_date_str)
+    if not args.force_run:
+        # 严禁因前一日延迟 20 小时的云端 schedule 在次日 09:00~14:59 盘中误触发并发送“盘中预览版”！
+        if 9 <= now_bj.hour < 15:
+            logger.warning(
+                "Skipping delayed schedule run during intraday hours (%s is before 15:00 A-share close).",
+                now_bj.strftime("%Y-%m-%d %H:%M"),
+            )
+            return 0
+        if not is_cn_trading_day(session_date):
+            logger.info("Skipping run: %s is not an A-share (XSHG) trading day.", bj_date_str)
+            return 0
+
+    subject = f"🇨🇳 A股收盘日报 | 当日交易量能 · 板块异动龙头 · 核心资讯 - {bj_date_str}"
+    min_sent_utc = dt.datetime.combine(session_date, dt.time(15, 0), tzinfo=BJ_TZ).astimezone(dt.timezone.utc)
+
+    if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
         return 0
 
     phase_tag = "收盘日报" if (now_bj.hour >= 15 or now_bj.hour < 9) else "盘中实测预览版（正式版每日15:15收盘后自动推送）"
@@ -565,8 +621,9 @@ def main() -> int:
 
     cfg = get_config()
     sender = EmailSender(cfg)
-    subject = f"🇨🇳 A股收盘日报 | 当日交易量能 · 板块异动龙头 · 核心资讯 - {bj_date_str}"
     if sender._is_email_configured():
+        if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
+            return 0
         ok = sender.send_to_email(content=full_report_md, subject=subject)
         if not ok:
             logger.error("Failed to send A-share report email!")
