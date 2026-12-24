@@ -156,6 +156,45 @@ def compute_rsi(series: pd.Series, period: int = 14) -> Optional[float]:
     return round(float(val), 1) if pd.notna(val) else None
 
 
+_TENCENT_US_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _preload_tencent_us_quotes(symbols: List[str]) -> None:
+    clean_syms = sorted({s.upper() for s in symbols if re.fullmatch(r"[A-Z]{1,6}", s.upper())})
+    if not clean_syms:
+        return
+    try:
+        for i in range(0, len(clean_syms), 40):
+            batch = clean_syms[i : i + 40]
+            q_str = ",".join(f"us{s}" for s in batch)
+            r = requests.get(f"http://qt.gtimg.cn/q={q_str}", timeout=10)
+            if r.status_code != 200:
+                continue
+            text = r.content.decode("gbk", errors="ignore")
+            for s in batch:
+                m = re.search(rf'v_us{s}="([^"]+)"', text)
+                if not m:
+                    continue
+                parts = m.group(1).split("~")
+                if len(parts) < 35:
+                    continue
+                try:
+                    c_px = float(parts[3] or 0)
+                    p_px = float(parts[4] or 0)
+                    o_px = float(parts[5] or 0)
+                    h_px = float(parts[33] or 0)
+                    l_px = float(parts[34] or 0)
+                    t_str = str(parts[30] or "").strip()
+                    t_date = t_str[:10] if len(t_str) >= 10 else ""
+                    if c_px > 0 and p_px > 0 and t_date:
+                        _TENCENT_US_CACHE[s] = {"close": c_px, "prev_close": p_px, "open": o_px, "high": h_px, "low": l_px, "trade_date": t_date}
+                except Exception:
+                    continue
+        logger.info("Preloaded %d official US exchange reference quotes from Tencent.", len(_TENCENT_US_CACHE))
+    except Exception as exc:
+        logger.warning("Tencent US reference preload skipped: %s", exc)
+
+
 def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) -> Dict[str, Any]:
     """拉取日线技术指标（含近5日动量）+ 5分钟级盘前/盘中/盘后分时精确切分（自动修补雅虎盘后时段当日日线 Close=NaN 问题）"""
     out: Dict[str, Any] = {"symbol": symbol, "ok": False}
@@ -234,14 +273,21 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
 
         # 2) 若当日常规交易已开盘/收盘但 1D 表尚未生成当日行，则直接用 5m 常规时段合成当日日线行（盘前 08:30 因尚无 09:30+ K线不会误合成）
         if hist_5m is not None and not hist_5m.empty:
-            latest_5m_date = hist_5m.index[-1].date()
-            if pd.Timestamp(hist_d.index[-1]).date() < latest_5m_date:
-                patched_latest = _resolve_intraday_regular_bar(latest_5m_date)
-                if patched_latest:
-                    new_ts = pd.Timestamp(latest_5m_date).tz_localize(hist_d.index.tz) if hist_d.index.tz is not None else pd.Timestamp(latest_5m_date)
-                    new_row = {col: 0.0 for col in hist_d.columns}
-                    new_row.update(patched_latest)
-                    hist_d.loc[new_ts] = new_row
+            existing_dates = {pd.Timestamp(x).date() for x in hist_d.index}
+            min_existing = min(existing_dates)
+            added_any = False
+            for d_5m in sorted({ts.date() for ts in hist_5m.index}):
+                if d_5m >= min_existing and d_5m not in existing_dates:
+                    patched_day = _resolve_intraday_regular_bar(d_5m)
+                    if patched_day:
+                        new_ts = pd.Timestamp(d_5m).tz_localize(hist_d.index.tz) if hist_d.index.tz is not None else pd.Timestamp(d_5m)
+                        new_row = {col: 0.0 for col in hist_d.columns}
+                        new_row.update(patched_day)
+                        hist_d.loc[new_ts] = new_row
+                        existing_dates.add(d_5m)
+                        added_any = True
+            if added_any:
+                hist_d = hist_d.sort_index()
 
         last_row = hist_d.iloc[-1]
         prev_row = hist_d.iloc[-2] if len(hist_d) >= 2 else last_row
@@ -260,6 +306,19 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
         reg_low = float(last_row["Low"])
         reg_vol = int(last_row["Volume"]) if pd.notna(last_row.get("Volume")) else 0
         prev_close = float(prev_row["Close"])
+        tq = _TENCENT_US_CACHE.get(symbol.upper())
+        if tq and tq.get("trade_date") == last_bar_date.isoformat() and tq.get("prev_close", 0) > 0:
+            tq_prev = float(tq["prev_close"])
+            if prev_close <= 0 or abs(prev_close - tq_prev) / tq_prev > 0.003:
+                logger.warning("[%s] Yahoo prev_close=%.2f != exchange %.2f; auto-corrected!", symbol, prev_close, tq_prev)
+                prev_close = tq_prev
+            if edition == "postmarket" and tq.get("close", 0) > 0:
+                if abs(reg_close - float(tq["close"])) / float(tq["close"]) < 0.02:
+                    reg_close = float(tq["close"])
+                if tq.get("high", 0) > 0:
+                    reg_high = max(reg_high, float(tq["high"]))
+                if tq.get("low", 0) > 0:
+                    reg_low = min(reg_low, float(tq["low"])) if reg_low > 0 else float(tq["low"])
         reg_chg_pct = round(((reg_close - prev_close) / prev_close) * 100.0, 2) if prev_close else 0.0
         amplitude_pct = round(((reg_high - reg_low) / prev_close) * 100.0, 2) if prev_close else 0.0
         vol_ratio = round(reg_vol / avg_vol20, 2) if avg_vol20 > 0 else None
@@ -991,6 +1050,8 @@ def _evaluate_intraday_candidate(
 
 def build_data_markdown(edition: str, now_ny: dt.datetime) -> Tuple[str, str]:
     """采集全量行情、全市场19大板块异动雷达与新闻，返回 (结构化数据面板 Markdown, 供 LLM 研判的完整上下文)"""
+    _all_syms = [s for s, _ in MACRO_TICKERS] + [s for s, _, _ in CORE_TICKERS] + [s for s, _, _, _ in US_SECTOR_ETFS] + [s for s, _, _ in SOXX_WEIGHT_TICKERS] + [s for s, _ in GOLD_MINER_WEIGHTS] + [x[0] for x in globals().get("WAR_ROOM_EXTRA_TICKERS", [])]
+    _preload_tencent_us_quotes(_all_syms)
     logger.info("Fetching macro & cross-asset indicators...")
     macro_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=False)) for sym, name in MACRO_TICKERS]
     spy_snap = next((s for sym, _, s in macro_snaps if sym == "SPY" and s.get("ok")), {})
