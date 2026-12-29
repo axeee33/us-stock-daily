@@ -17,6 +17,7 @@ import email.utils
 import logging
 import os
 import re
+import ssl
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,6 +28,8 @@ from zoneinfo import ZoneInfo
 import litellm
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 
 from data_provider.base import DataFetcherManager
 from src.config import get_config, setup_env
@@ -527,10 +530,25 @@ def fetch_cn_flash_news(now_bj: dt.datetime) -> List[str]:
 
     # Google News 中文 A股要闻补充（强制解析真实发布时间与来源媒体，剔除 >36h 旧闻）
     try:
+        class _TolerantSSL(HTTPAdapter):
+            def init_poolmanager(self, *a: Any, **kw: Any) -> Any:
+                ctx = create_urllib3_context()
+                ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+                kw["ssl_context"] = ctx
+                return super().init_poolmanager(*a, **kw)
+
+            def proxy_manager_for(self, proxy: str, **kw: Any) -> Any:
+                ctx = create_urllib3_context()
+                ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+                kw["ssl_context"] = ctx
+                return super().proxy_manager_for(proxy, **kw)
+
+        sess = requests.Session()
+        sess.mount("https://", _TolerantSSL(max_retries=2))
         q = quote_plus("A股 OR 沪指 OR 创业板 OR 板块 涨停 when:1d")
-        gr = requests.get(
+        gr = sess.get(
             f"https://news.google.com/rss/search?q={q}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
-            headers={"User-Agent": "Mozilla/5.0"},
+            headers={"User-Agent": "Mozilla/5.0", "Connection": "close"},
             timeout=12,
         )
         root = ET.fromstring(gr.text)
