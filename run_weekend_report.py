@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-周一早间《周末全球与A/美股重磅要闻早报》生成器（每周一北京时间 07:00 自动运行）
-覆盖维度：
-1. 周一早盘全球期货与7x24跨资产实时反应（纳指/标普期货、COMEX黄金/白银、原油、美元、美债、比特币 + 核心关注ETF上周五收盘基准）
-2. 国内与A股周末 48~60 小时重磅政策、部委动态、产业利好与今日 A 股开盘板块催化（新浪 7x24 多频道深度回溯 + Google News 中文财经）
-3. 海外宏观、美联储、关税/地缘与华尔街周度板块风向（Google News US 深度检索）
-4. 美股核心标的周末专项情报（QQQ / 半导体 SOXX·SOXL·SOXS 及十大权重 NVDA·AMD·AVGO·MU·TSM / 黄金金矿 GDXU·GDXD）
-5. 本周中美重磅财经日历与交易雷区预警
+周一早间《周末全球与A/美股重磅要闻早报》生成器（每周一北京时间 07:25 自动运行）
+v2 升级亮点：
+1. 调度延后至周一 07:25 BJ（美东周日 18:25/19:25），确保 CME 股指与黄金期货真正开盘出新 K 线！
+2. 彻底修复“上周五旧价冒充周一早盘 + 涨跌幅基准错位”硬伤：严格校验 5m K 线时间戳是否为最新交易时段（且结合 fast_info 补齐早盘首段实时价）；若交易所休市尚未出新价，明确标注“(休市未开盘)”并严禁 AI 误判为早盘大涨！
+3. 顶部【⚡ 30秒一屏决策卡】+ 5~6列手机友好紧凑表格 + 总字数精炼可控。
+4. 新闻强制带 `[时间 | 来源]` 并过滤 >72h 旧闻，优先排序权威财经媒体。
+5. 免费大模型 503/429 退避重试链，显著降低掉到 flash-lite 概率。
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import email.utils
 import logging
 import os
 import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,25 +49,31 @@ logger = logging.getLogger("weekend_report")
 BJ_TZ = ZoneInfo("Asia/Shanghai")
 NY_TZ = ZoneInfo("America/New_York")
 
+TIER1_NEWS_SOURCES = (
+    "reuters", "bloomberg", "wall street journal", "wsj", "cnbc", "financial times",
+    "barron", "marketwatch", "yahoo finance", "associated press", "ap news",
+    "财联社", "证券时报", "上海证券报", "第一财经", "界面新闻", "新华社", "央视",
+)
+
 MONDAY_FUTURES_AND_CROSS_ASSETS: List[Tuple[str, str]] = [
-    ("NQ=F", "纳指100期货 (周一早盘)"),
-    ("ES=F", "标普500期货 (周一早盘)"),
-    ("YM=F", "道指期货 (周一早盘)"),
-    ("GC=F", "COMEX黄金期货 (周一早盘)"),
+    ("NQ=F", "纳指100期货"),
+    ("ES=F", "标普500期货"),
+    ("YM=F", "道指期货"),
+    ("GC=F", "COMEX黄金期货"),
     ("SI=F", "COMEX白银期货"),
     ("CL=F", "WTI原油期货"),
-    ("DX-Y.NYB", "美元指数 (DXY)"),
-    ("^TNX", "10年期美债收益率"),
-    ("BTC-USD", "比特币 (周末7x24情绪)"),
+    ("DX-Y.NYB", "美元指数(DXY)"),
+    ("^TNX", "10Y美债利率"),
+    ("BTC-USD", "比特币(7x24)"),
 ]
 
 FRIDAY_WATCHLIST_BENCHMARKS: List[Tuple[str, str]] = [
-    ("QQQ", "纳指100 ETF"),
-    ("SOXX", "半导体基准 ETF"),
-    ("SOXL", "3倍做多半导体"),
-    ("SOXS", "3倍做空半导体"),
-    ("GDXU", "3倍做多金矿"),
-    ("GDXD", "3倍做空金矿"),
+    ("QQQ", "纳指100"),
+    ("SOXX", "半导体ETF"),
+    ("SOXL", "3X多半导体"),
+    ("SOXS", "3X空半导体"),
+    ("GDXU", "3X多金矿"),
+    ("GDXD", "3X空金矿"),
     ("NVDA", "英伟达"),
     ("AMD", "超威半导体"),
     ("AVGO", "博通"),
@@ -84,8 +91,9 @@ def fmt_us_pct(val: Optional[float]) -> str:
     return f"{icon} {sign}{v:.2f}%"
 
 
-def fetch_cross_asset_quote(symbol: str, fetch_news: bool = False) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"symbol": symbol, "ok": False, "news": []}
+def fetch_cross_asset_quote(symbol: str, now_bj: dt.datetime, fetch_news: bool = False) -> Dict[str, Any]:
+    """拉取跨资产周一早盘实时价与上周五收盘基准，严格校验时间戳防止休市旧价冒充周一早盘！"""
+    out: Dict[str, Any] = {"symbol": symbol, "ok": False, "news": [], "is_live_monday": False}
     try:
         ticker = yf.Ticker(symbol)
         hd = ticker.history(period="10d", interval="1d", auto_adjust=False)
@@ -95,32 +103,60 @@ def fetch_cross_asset_quote(symbol: str, fetch_news: bool = False) -> Dict[str, 
         if hd.empty:
             return out
 
-        last_d_row = hd.iloc[-1]
-        prev_d_row = hd.iloc[-2] if len(hd) >= 2 else last_d_row
-        last_d_date = pd.Timestamp(hd.index[-1]).date()
-        last_d_close = float(last_d_row["Close"])
-        prev_d_close = float(prev_d_row["Close"])
-        d_chg_pct = round(((last_d_close - prev_d_close) / prev_d_close) * 100.0, 2) if prev_d_close else 0.0
+        # 确定“上周最后一个常规交易日”日线作为基准（若 1d 已经切到周一新日线，则前一行是上周五收盘）
+        now_ny_date = now_bj.astimezone(NY_TZ).date()
+        hd_dates = [pd.Timestamp(x).date() for x in hd.index]
+        # 若最后一根日线是今日(周一)或周日夜盘新开日线，则上周收盘为倒数第二根
+        if len(hd) >= 2 and hd_dates[-1] >= now_bj.date():
+            fri_row = hd.iloc[-2]
+            prev_fri_row = hd.iloc[-3] if len(hd) >= 3 else fri_row
+            fri_date = hd_dates[-2]
+        else:
+            fri_row = hd.iloc[-1]
+            prev_fri_row = hd.iloc[-2] if len(hd) >= 2 else fri_row
+            fri_date = hd_dates[-1]
 
-        live_price = last_d_close
-        live_chg_pct = d_chg_pct
-        live_time_str = last_d_date.isoformat()
+        fri_close = float(fri_row["Close"])
+        prev_fri_close = float(prev_fri_row["Close"])
+        fri_chg_pct = round(((fri_close - prev_fri_close) / prev_fri_close) * 100.0, 2) if prev_fri_close else 0.0
+
+        live_price = fri_close
+        live_chg_pct: Optional[float] = None
+        live_time_str = f"{fri_date.strftime('%m-%d')} 收盘(待开盘)"
+        is_live_monday = False
 
         try:
             h5 = ticker.history(period="5d", interval="5m", prepost=True, auto_adjust=False)
             if h5 is not None and not h5.empty:
                 h5_bj = h5.copy()
                 h5_bj.index = h5_bj.index.tz_convert(BJ_TZ)
-                last_5m_price = float(h5_bj["Close"].iloc[-1])
                 last_5m_ts = h5_bj.index[-1]
-                # 若 5m 最新时间比日线最新日期更新（例如周一早间 CME 期货开盘），以上周五日线收盘为基准算早盘跳空/涨跌
-                ref_base = last_d_close if last_5m_ts.astimezone(NY_TZ).date() > last_d_date else prev_d_close
-                if ref_base > 0:
+                last_5m_price = float(h5_bj["Close"].iloc[-1])
+                age_hours = (now_bj - last_5m_ts).total_seconds() / 3600.0
+                # 仅当 5m 最新K线距离当前 <= 4 小时且日期晚于上周收盘日，才视为真实周一早盘/周末实时行情！
+                if age_hours <= 4.0 and last_5m_ts.astimezone(NY_TZ).date() > fri_date and fri_close > 0:
                     live_price = last_5m_price
-                    live_chg_pct = round(((live_price - ref_base) / ref_base) * 100.0, 2)
+                    live_chg_pct = round(((live_price - fri_close) / fri_close) * 100.0, 2)
                     live_time_str = last_5m_ts.strftime("%m-%d %H:%M BJ")
+                    is_live_monday = True
+                else:
+                    live_time_str = f"{last_5m_ts.strftime('%m-%d %H:%M BJ')} (休市旧价)"
         except Exception:
             pass
+
+        # 若期货刚开盘 5m 延迟但 fast_info 已有周一实时跳空价（与周五收盘不同），补充抓取
+        if not is_live_monday and (symbol.endswith("=F") or symbol == "BTC-USD"):
+            try:
+                fi_px = getattr(ticker.fast_info, "last_price", None)
+                if fi_px and float(fi_px) > 0 and fri_close > 0:
+                    diff_ratio = abs(float(fi_px) - fri_close) / fri_close
+                    if 0.0003 <= diff_ratio <= 0.15:
+                        live_price = round(float(fi_px), 2)
+                        live_chg_pct = round(((live_price - fri_close) / fri_close) * 100.0, 2)
+                        live_time_str = f"{now_bj.strftime('%m-%d %H:%M BJ')} (实时)"
+                        is_live_monday = True
+            except Exception:
+                pass
 
         chg_5d = None
         if len(hd) >= 6 and float(hd["Close"].iloc[-6]) > 0:
@@ -130,65 +166,92 @@ def fetch_cross_asset_quote(symbol: str, fetch_news: bool = False) -> Dict[str, 
         out.update(
             {
                 "ok": True,
-                "fri_close": round(last_d_close, 2),
-                "fri_chg_pct": d_chg_pct,
+                "fri_close": round(fri_close, 2),
+                "fri_chg_pct": fri_chg_pct,
                 "live_price": round(live_price, 2),
                 "live_chg_pct": live_chg_pct,
                 "chg_5d_pct": chg_5d,
                 "live_time": live_time_str,
+                "is_live_monday": is_live_monday,
             }
         )
 
         if fetch_news:
+            cutoff_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=72)
             parsed_news: List[str] = []
-            for item in (ticker.news or [])[:4]:
+            for item in (ticker.news or [])[:3]:
                 content = item.get("content") if isinstance(item, dict) else None
                 if isinstance(content, dict):
                     title = (content.get("title") or "").strip()
-                    pub = (content.get("pubDate") or content.get("displayTime") or "")[:16].replace("T", " ")
-                    summary = (content.get("summary") or "").strip()[:140]
+                    pub_raw = (content.get("pubDate") or content.get("displayTime") or "").strip()
+                    provider = ((content.get("provider") or {}).get("displayName") or "Yahoo Finance").strip()
+                    pub_fmt = pub_raw[:16].replace("T", " ")
+                    if pub_raw:
+                        try:
+                            p_dt = dt.datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+                            if p_dt < cutoff_utc:
+                                continue
+                            pub_fmt = p_dt.astimezone(NY_TZ).strftime("%m-%d %H:%M ET")
+                        except Exception:
+                            pass
                     if title:
-                        parsed_news.append(f"- [{symbol} | {pub}] {title}" + (f" — {summary}" if summary else ""))
+                        parsed_news.append(f"- [{symbol} | {pub_fmt} | {provider}] {title}")
             out["news"] = parsed_news
     except Exception as exc:
         logger.warning("Quote fetch skipped for %s: %s", symbol, exc)
     return out
 
 
-def fetch_google_rss(query: str, lang: str = "en", max_items: int = 8) -> List[str]:
+def fetch_google_rss(query: str, lang: str = "en", max_items: int = 8, max_age_hours: int = 72) -> List[str]:
     if lang == "zh":
         url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
-        tz = BJ_TZ
-        tz_label = "BJ"
+        tz, tz_label = BJ_TZ, "BJ"
     else:
         url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
-        tz = NY_TZ
-        tz_label = "ET"
+        tz, tz_label = NY_TZ, "ET"
 
-    items_out: List[str] = []
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    cutoff_utc = now_utc - dt.timedelta(hours=max_age_hours)
+    ranked: List[Tuple[int, float, str]] = []
     try:
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=14)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
-        for item in root.findall(".//item")[:max_items]:
-            title = (item.findtext("title") or "").strip()
+        for item in root.findall(".//item")[: max_items * 2]:
+            raw_title = (item.findtext("title") or "").strip()
             pub_date = (item.findtext("pubDate") or "").strip()
+            src_el = item.find("source")
+            source_name = (src_el.text or "").strip() if src_el is not None else ""
+            if source_name and raw_title.endswith(f" - {source_name}"):
+                title = raw_title[: -len(f" - {source_name}")].strip()
+            else:
+                title = raw_title
+
             ts_str = ""
+            epoch = 0.0
             if pub_date:
                 try:
-                    dt_obj = email.utils.parsedate_to_datetime(pub_date).astimezone(tz)
-                    ts_str = dt_obj.strftime(f"%m-%d %H:%M {tz_label}")
+                    dt_obj = email.utils.parsedate_to_datetime(pub_date).astimezone(dt.timezone.utc)
+                    if dt_obj < cutoff_utc:
+                        continue
+                    epoch = dt_obj.timestamp()
+                    ts_str = dt_obj.astimezone(tz).strftime(f"%m-%d %H:%M {tz_label}")
                 except Exception:
                     ts_str = pub_date[:16]
-            if title:
-                items_out.append(f"- [{ts_str}] {title}" if ts_str else f"- {title}")
+            if not title:
+                continue
+            tag = " | ".join(x for x in (ts_str, source_name or "News") if x)
+            tier = 0 if any(k in source_name.lower() for k in TIER1_NEWS_SOURCES) else 1
+            ranked.append((tier, -epoch, f"- [{tag}] {title}"))
     except Exception as exc:
         logger.warning("Google RSS warning (%s): %s", query[:40], exc)
-    return items_out
+
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return [x[2] for x in ranked[:max_items]]
 
 
 def fetch_sina_weekend_telegraph(now_bj: dt.datetime) -> List[str]:
-    """深度回溯周末 60 小时新浪 7x24 财经电报（沪深股市频道 + 全球宏观重磅频道）"""
+    """回溯周末 64 小时新浪 7x24 财经电报"""
     cutoff = now_bj - dt.timedelta(hours=64)
     collected: List[str] = []
     seen = set()
@@ -200,13 +263,10 @@ def fetch_sina_weekend_telegraph(now_bj: dt.datetime) -> List[str]:
         "黄金", "金价", "原油", "中东", "英伟达", "特斯拉", "苹果", "华为", "券商", "ETF",
     )
 
-    for tag_id, max_pages in [(10, 7), (0, 7)]:
+    for tag_id, max_pages in [(10, 6), (0, 6)]:
         for page in range(1, max_pages + 1):
             try:
-                url = (
-                    f"https://zhibo.sina.com.cn/api/zhibo/feed?"
-                    f"page={page}&page_size=30&zhibo_id=152&tag_id={tag_id}&dire=f&dpc=1"
-                )
+                url = f"https://zhibo.sina.com.cn/api/zhibo/feed?page={page}&page_size=30&zhibo_id=152&tag_id={tag_id}&dire=f&dpc=1"
                 r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
                 feed_list = r.json().get("result", {}).get("data", {}).get("feed", {}).get("list", [])
                 for it in feed_list:
@@ -223,169 +283,167 @@ def fetch_sina_weekend_telegraph(now_bj: dt.datetime) -> List[str]:
                             pass
                     if tag_id == 0 and not any(k in text for k in key_terms):
                         continue
-                    dedup_k = text[:36]
+                    dedup_k = text[:34]
                     if dedup_k in seen:
                         continue
                     seen.add(dedup_k)
                     short_ts = ctime[5:16] if len(ctime) >= 16 else ctime
-                    collected.append(f"- [{short_ts} BJ] {text[:220]}")
+                    collected.append(f"- [{short_ts} BJ | 新浪7x24] {text[:200]}")
             except Exception as exc:
                 logger.debug("Sina weekend feed tag=%s page=%s warning: %s", tag_id, page, exc)
 
-    return collected[:55]
+    return collected[:40]
 
 
 def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
     logger.info("Fetching Monday morning futures & cross-asset reaction...")
-    futures_rows = [(sym, name, fetch_cross_asset_quote(sym, fetch_news=False)) for sym, name in MONDAY_FUTURES_AND_CROSS_ASSETS]
+    futures_rows = [(sym, name, fetch_cross_asset_quote(sym, now_bj, fetch_news=False)) for sym, name in MONDAY_FUTURES_AND_CROSS_ASSETS]
 
     logger.info("Fetching Friday closing benchmarks & weekend ticker news...")
     bench_rows = [
-        (sym, name, fetch_cross_asset_quote(sym, fetch_news=(sym in ("QQQ", "SOXX", "NVDA", "AMD", "AVGO", "MU", "TSM"))))
+        (sym, name, fetch_cross_asset_quote(sym, now_bj, fetch_news=(sym in ("QQQ", "SOXX", "NVDA", "AMD", "AVGO", "MU", "TSM"))))
         for sym, name in FRIDAY_WATCHLIST_BENCHMARKS
     ]
 
-    logger.info("Fetching weekend 60h Sina 7x24 telegraph...")
+    logger.info("Fetching weekend 64h Sina 7x24 telegraph & verified RSS...")
     sina_weekend = fetch_sina_weekend_telegraph(now_bj)
-
-    logger.info("Fetching Chinese weekend policy & A-share sector RSS...")
-    cn_policy_rss = fetch_google_rss("(证监会 OR 央行 OR 国务院 OR 发改委 OR 工信部 OR 财政部) 财经 OR A股 when:3d", lang="zh", max_items=10)
-    cn_sector_rss = fetch_google_rss("(A股 OR 券商策略 OR 板块) (芯片 OR 人工智能 OR 算力 OR 机器人 OR 新能源 OR 消费 OR 并购) when:3d", lang="zh", max_items=10)
-
-    logger.info("Fetching US macro, sector, semiconductor, gold & week-ahead calendar RSS...")
-    us_macro_rss = fetch_google_rss("(Wall Street OR Federal Reserve OR tariffs OR Treasury yields OR week ahead) stock market when:3d", lang="en", max_items=10)
-    us_semi_rss = fetch_google_rss("(SOXX OR Nvidia NVDA OR AMD OR Broadcom AVGO OR Micron MU OR TSMC OR semiconductor chip) when:3d", lang="en", max_items=10)
-    us_gold_rss = fetch_google_rss("(Gold price OR gold miners OR Newmont OR GDX OR central bank gold OR geopolitical) when:3d", lang="en", max_items=8)
-    us_cal_rss = fetch_google_rss('("week ahead" OR "economic calendar" OR "earnings this week" OR CPI OR Fed) stocks when:3d', lang="en", max_items=8)
+    cn_policy_rss = fetch_google_rss("(证监会 OR 央行 OR 国务院 OR 发改委 OR 工信部 OR 财政部) 财经 OR A股 when:3d", lang="zh", max_items=8)
+    cn_sector_rss = fetch_google_rss("(A股 OR 券商策略 OR 板块) (芯片 OR 人工智能 OR 算力 OR 机器人 OR 新能源 OR 消费 OR 并购) when:3d", lang="zh", max_items=8)
+    us_macro_rss = fetch_google_rss("(Wall Street OR Federal Reserve OR tariffs OR Treasury yields OR week ahead) stock market when:3d", lang="en", max_items=8)
+    us_semi_rss = fetch_google_rss("(SOXX OR Nvidia NVDA OR AMD OR Broadcom AVGO OR Micron MU OR TSMC OR semiconductor chip) when:3d", lang="en", max_items=8)
+    us_gold_rss = fetch_google_rss("(Gold price OR gold miners OR Newmont OR GDX OR geopolitical) when:3d", lang="en", max_items=6)
+    us_cal_rss = fetch_google_rss('("week ahead" OR "economic calendar" OR "earnings this week" OR CPI OR Fed) stocks when:3d', lang="en", max_items=6)
 
     lines: List[str] = []
 
-    # 表一：周一早盘全球期货与跨资产风向标
-    lines.append("## 一、 周一早盘全球期货与跨资产实时风向标")
-    lines.append("| 跨资产指标 | 代码 | 周一早盘最新 | 早盘/周末变动 | 上周五收盘 | 近5日累计 | 最新行情时间 |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
-    any_futures = False
+    live_cnt = sum(1 for sym, _, q in futures_rows if sym.endswith("=F") and q.get("is_live_monday"))
+    lines.append("## 一、 周一早盘全球期货与跨资产风向标")
+    if live_cnt == 0:
+        lines.append("> ⚠️ **注**：当前 CME 期货尚未产生周一最新成交 K 线（或遇欧美假期休市），下表价格为上一交易日收盘旧价，AI严禁将其误读为“周一早盘异动”！\n")
+    lines.append("| 跨资产指标 | 周一最新 | 较上周五 | 上周五收盘 | 近5日 | 行情时间 |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for sym, name, q in futures_rows:
         if not q.get("ok"):
             continue
-        any_futures = True
-        c5 = f"{q['chg_5d_pct']:+.2f}%" if q.get("chg_5d_pct") is not None else "—"
+        c5 = f"{q['chg_5d_pct']:+.1f}%" if q.get("chg_5d_pct") is not None else "—"
+        chg_cell = fmt_us_pct(q["live_chg_pct"]) if q.get("is_live_monday") else "待开盘"
         lines.append(
-            f"| **{name}** | `{sym}` | **{q['live_price']}** | {fmt_us_pct(q['live_chg_pct'])} | "
-            f"{q['fri_close']} | {c5} | `{q['live_time']}` |"
+            f"| **{name}** (`{sym}`) | **{q['live_price']}** | {chg_cell} | {q['fri_close']} | {c5} | `{q['live_time']}` |"
         )
-    if not any_futures:
-        lines.append("| 跨资产期货数据暂未返回 | — | — | — | — | — | — |")
     lines.append("")
 
-    # 表二：核心关注标的上周五收盘水位基准（本周开盘锚点）
-    lines.append("## 二、 核心关注标的上周五收盘水位基准（本周开局锚点）")
-    lines.append("| 标的 | 名称 | 上周五收盘价 | 上周五涨跌 | 近5日累计 | 最新盘前/夜盘参考 |")
-    lines.append("| :---: | :--- | :---: | :---: | :---: | :---: |")
+    lines.append("## 二、 核心关注标的上周五收盘锚点")
+    lines.append("| 标的 | 上周五收盘 | 上周五涨跌 | 近5日累计 |")
+    lines.append("| :--- | :---: | :---: | :---: |")
     for sym, name, q in bench_rows:
         if not q.get("ok"):
             continue
-        c5 = f"{q['chg_5d_pct']:+.2f}%" if q.get("chg_5d_pct") is not None else "—"
-        ext_ref = f"{q['live_price']} ({fmt_us_pct(q['live_chg_pct'])})" if q["live_price"] != q["fri_close"] else "待美股周一盘前开启"
-        lines.append(f"| **`{sym}`** | {name} | **{q['fri_close']}** | {fmt_us_pct(q['fri_chg_pct'])} | {c5} | {ext_ref} |")
+        c5 = f"{q['chg_5d_pct']:+.1f}%" if q.get("chg_5d_pct") is not None else "—"
+        lines.append(f"| **`{sym}`** {name} | **{q['fri_close']}** | {fmt_us_pct(q['fri_chg_pct'])} | {c5} |")
     lines.append("")
 
     data_tables_md = "\n".join(lines)
 
-    # 组装多源去重情报池供大模型深度提炼
     news_sections: List[str] = []
     seen_lines = set()
 
     def _add_bucket(title: str, items: List[str]) -> None:
         clean_items: List[str] = []
         for it in items:
-            key = re.sub(r"^-\s*\[[^\]]+\]\s*", "", it)[:32]
+            key = re.sub(r"^-\s*\[[^\]]+\]\s*", "", it)[:30]
             if key not in seen_lines:
                 seen_lines.add(key)
                 clean_items.append(it)
         if clean_items:
             news_sections.append(f"### {title}\n" + "\n".join(clean_items))
 
-    _add_bucket("国内与全球周末 7x24 实时财经电报（新浪财经回溯）", sina_weekend)
-    _add_bucket("国内部委政策与监管周末要闻（Google News 中文）", cn_policy_rss)
-    _add_bucket("A股周末券商策略与热门行业催化（Google News 中文）", cn_sector_rss)
-    _add_bucket("华尔街宏观、美联储、关税与地缘周末要闻", us_macro_rss)
-    _add_bucket("美股半导体（SOXX / NVDA / AMD / AVGO / MU / TSM）周末情报", us_semi_rss)
-    _add_bucket("黄金、金矿与避险资产周末情报", us_gold_rss)
-    _add_bucket("本周全球重磅财经日历与财报前瞻线索", us_cal_rss)
+    _add_bucket("国内与全球周末 7x24 电报", sina_weekend)
+    _add_bucket("国内部委政策与监管周末要闻", cn_policy_rss)
+    _add_bucket("A股周末券商策略与热门题材", cn_sector_rss)
+    _add_bucket("华尔街宏观、美联储与地缘要闻", us_macro_rss)
+    _add_bucket("美股半导体周末情报", us_semi_rss)
+    _add_bucket("黄金与金矿周末情报", us_gold_rss)
+    _add_bucket("本周重磅财经日历线索", us_cal_rss)
 
     yf_direct_news: List[str] = []
     for _, _, q in bench_rows:
         yf_direct_news.extend(q.get("news") or [])
-    _add_bucket("Yahoo Finance 核心持仓个股周末直连资讯", yf_direct_news[:18])
+    _add_bucket("核心标的 Yahoo 直连资讯", yf_direct_news[:12])
 
-    llm_context = f"{data_tables_md}\n\n## 周末 60 小时多源采集新闻池\n\n" + "\n\n".join(news_sections)
+    llm_context = f"{data_tables_md}\n\n## 周末多源采集新闻池（带时间与来源）\n\n" + "\n\n".join(news_sections)
     return data_tables_md, llm_context
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in ("503", "429", "unavailable", "overloaded", "timeout", "timed out", "rate", "resource_exhausted", "connection"))
 
 
 def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
     cfg = get_config()
     primary_model = cfg.litellm_model or "gemini/gemini-4-hydrogen"
-    fallbacks = list(
-        cfg.litellm_fallback_models
-        or ["gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"]
-    )
+    fallbacks = list(cfg.litellm_fallback_models or ["gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
-    prompt = f"""你是一位横跨 A 股与华尔街美股的首席宏观及多资产策略师。当前是北京时间 **{bj_date_str} 周一早上**（A股即将于 09:30 开盘，美股期货早盘已开启交易）。
-请基于下方刚刚采集的【周一早盘全球期货实时反应、上周五核心标的收盘基准、以及过去整个周末（周六~周一早间）的中美政策/行业/个股全量新闻池】，撰写一份高密度、强实战导向的《周一早报：周末全球与A/美股重磅要闻总览》。
+    prompt = f"""你是横跨 A 股与华尔街美股的首席策略师。当前是北京时间 **{bj_date_str} 周一早上**。请基于下方真实数据与新闻池，撰写一份**高密度、手机30秒可读完核心结论、正文总字数严格控制在 1,500 ~ 2,100 中文字**的《周一早报》。
 
-请严格按以下 Markdown 章节输出（中文，全部基于下方真实采集数据与新闻，严禁编造或空泛套话）：
+**铁律**：
+1. **严禁把休市旧价当早盘行情**：若表一标明“待开盘/休市旧价”，必须如实说明期货尚未开盘，只依据新闻和上周五水位定调，绝不虚构“周一早盘大涨”。
+2. **新闻必带出处时间**：重大地缘/政策新闻必须标注 `[时间 | 来源]`；遇争议/单一来源消息须标明“待确认”。
+3. **拒绝废话复读**：开门见山给干货。
 
-### 🎯 一、 周末全局核心定调与周一早盘期货反应
-- **周末最大增量变量**：用 3~4 条核心结论概括本周末国内外最重要的宏观/政策/地缘事件。
-- **周一早盘资金态度**：结合【周一早盘全球期货与跨资产实时风向标】（纳指期货 `NQ=F`、标普期货 `ES=F`、COMEX黄金 `GC=F`、原油、美元、比特币周末表现），判断早盘全球资金处于 **进攻 (Risk-On)** 还是 **避险 (Risk-Off)** 模式，给出本周开局情绪评分（0~100）。
+请严格按以下 Markdown 结构输出：
 
-### 🇨🇳 二、 国内周末重磅政策与今日（周一）A股板块异动前瞻
-- **周末国内重磅消息梳理**：逐条提炼周末国务院/央行/证监会/发改委/工信部及重大产业新闻（保留消息核心数据与出处时间），每条明确标注 **【利好/利空映射板块】**。
-- **今日 09:30 A股开盘风口预判**：综合周末发酵热度与券商策略共识，点名今日 A 股开盘最值得重点盯盘的 **2~4 个潜在领涨板块/题材方向**，以及需要规避的利空承压方向。
+### ⚡ 30秒一屏决策卡
+- **周末最大增量**：（1~2句话提炼最影响今日开盘的中美大事件）
+- **早盘风向**：（基于真实周一早盘期货或周末事件给出 Risk-On/Off 定调与开局评分 `0~100`）
+- **今日 A 股盯盘风口**：（点名 2~3 个最可能领涨的板块 + 1 个避雷方向）
+- **美股周初关注**：（`QQQ` / 半导体 `SOXL·SOXS` / 金矿 `GDXU·GDXD` 一句话定调）
 
-### 🇺🇸 三、 海外宏观地缘与美股新资金关注板块线索
-- 提炼周末海外重磅动态（美联储官员表态/利率预期、关税贸易、地缘局势、AI算力基建/电力核电/生物医药/金融能源等行业新催化），回答：**周末是否有新的美股板块出现政策或产业级利好、值得本周重点跟踪资金流入？**
+### 🇨🇳 一、 国内周末政策与今日 A 股开盘催化
+- 精选 **4~5 条**周末国内重磅政策/产业消息（带 `[时间 | 来源]` + `【利好/利空板块】`），并用 2 句话总结 09:30 开盘重点观察方向。
 
-### 🔬 四、 美股核心关注标的周末情报（QQQ · 半导体3X · 金矿3X）
-- **半导体链（`SOXX` / `SOXL` / `SOXS` 及 `NVDA`·`AMD`·`AVGO`·`MU`·`TSM` 等权重股）**：汇总周末涉及芯片供应链、AI 大厂资本开支、出口管制或新品/订单的关键新闻，结合纳指期货早盘方向评估本周初段多空倾向。
-- **黄金与三倍金矿（`GC=F` / `GDXU` / `GDXD`）**：结合周末地缘避险情绪、美元美债动向及周一早盘期金表现，给出周初观察逻辑。
-- **纳指 `QQQ`**：给出本周开局核心参考支撑/压力锚点（基于上周五收盘基准）。
+### 🇺🇸 二、 海外宏观与美股核心标的（QQQ · 半导体 · 金矿）周末情报
+- **宏观与新板块线索**：简评美联储/关税/地缘与是否有新美股板块获周末催化（2~3条，带来源）。
+- **半导体（`SOXX`/`SOXL`/`SOXS`）**：汇总芯片权重股周末核心新闻，结合早盘期货定调周初节奏。
+- **黄金金矿（`GC=F`/`GDXU`/`GDXD`） & `QQQ`**：简要点出周初多空逻辑与锚点。
 
-### 📅 五、 本周中美重磅财经日历与交易雷区预警
-- 根据新闻池线索梳理本周即将登场的关键事件（如重要经济数据、央行决议/讲话、重磅科技股财报、国内重要会议或解禁/交割节点），提醒本周哪几天是波动放大窗口。
+### 📅 三、 本周中美重磅日历与波动雷区
+- 按时间顺序列出本周最需警惕的 **3~5 个**宏观数据、会议、财报或休市节点。
 
 ---
-以下为实时抓取的周一早盘跨资产数据与周末 60 小时新闻池：
+以下为实时抓取的跨资产数据与周末新闻池：
 
 {llm_context}"""
 
     litellm.drop_params = True
     last_err: Optional[Exception] = None
-    for model_name in models_to_try:
-        try:
-            logger.info("Calling LLM model: %s ...", model_name)
-            resp = litellm.completion(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                api_key=api_key,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            if content:
-                return (
-                    content
-                    + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：本周一早报汇总周末公开财经资讯与早盘期货数据，仅供投研参考，不构成投资建议。*"
+    for idx_m, model_name in enumerate(models_to_try):
+        max_attempts = 2 if idx_m < len(models_to_try) - 1 else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                logger.info("Calling LLM model: %s (attempt %d/%d)...", model_name, attempt, max_attempts)
+                resp = litellm.completion(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    api_key=api_key,
+                    timeout=90,
                 )
-        except Exception as exc:
-            logger.warning("Model %s failed: %s", model_name, exc)
-            last_err = exc
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研参考，不构成投资建议。*"
+            except Exception as exc:
+                logger.warning("Model %s attempt %d failed: %s", model_name, attempt, exc)
+                last_err = exc
+                if attempt < max_attempts and _is_retryable_llm_error(exc):
+                    time.sleep(5)
+                    continue
+                break
     raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
 
 
 def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
-    """检查 Gmail 收件箱是否已在周一早间收到相同主题早报，彻底杜绝重复发信（异常时自动放行确保必达）"""
     sender_addr = (os.getenv("EMAIL_SENDER") or "").strip()
     sender_pwd = (os.getenv("EMAIL_PASSWORD") or "").strip()
     if not sender_addr or not sender_pwd or "@gmail.com" not in sender_addr.lower():
@@ -421,12 +479,12 @@ def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
                 logger.info("Gmail Dedup: '%s' already delivered (Date: %s). Skipping duplicate.", subject, date_hdr)
                 return True
     except Exception as exc:
-        logger.warning("Gmail IMAP dedup check skipped (fail-open to guarantee delivery): %s", exc)
+        logger.warning("Gmail IMAP dedup check skipped (fail-open): %s", exc)
     return False
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Monday Morning Weekend Financial News Briefing (07:00 CST)")
+    parser = argparse.ArgumentParser(description="Monday Morning Weekend Financial News Briefing (07:25 CST)")
     parser.add_argument("--force-run", action="store_true", help="跳过周一日期检查强制运行")
     parser.add_argument("--allow-duplicate", action="store_true", help="允许在同一周一重复发送早报")
     args = parser.parse_args()
@@ -451,10 +509,9 @@ def main() -> int:
     ai_analysis_md = call_weekend_llm_analysis(bj_date_str, llm_context)
 
     header_md = (
-        f"# 🗞️ 周一早报：周末全球与A/美股重磅要闻总览（{bj_date_str}）\n\n"
-        f"> **推送时段**：每周一北京时间 `07:00` 启动（A股开盘前全局前瞻 & 美股新周开局定调）  \n"
-        f"> **生成时间**：北京时间 `{now_bj.strftime('%Y-%m-%d %H:%M')}` ｜ 美东 `{now_ny.strftime('%Y-%m-%d %H:%M %Z')}`  \n"
-        f"> **覆盖范围**：周一早盘纳指/黄金期货实时反应 ｜ 国内周末政策与今日A股异动板块 ｜ 海外宏观与美股核心标的（`QQQ`/`SOXX`/`SOXL`/`SOXS`/`GDXU`/`GDXD`）周末情报\n\n"
+        f"# 🗞️ 周一早报：周末全球与A/美股要闻总览（{bj_date_str}）\n\n"
+        f"> **推送时段**：每周一北京时间 `07:25` 启动（待 CME 周一期货出新 K 线后采集）  \n"
+        f"> **生成时间**：北京时间 `{now_bj.strftime('%Y-%m-%d %H:%M')}` ｜ 美东 `{now_ny.strftime('%Y-%m-%d %H:%M %Z')}`\n\n"
         f"---\n\n"
     )
     full_report_md = f"{header_md}{ai_analysis_md}\n\n---\n\n{data_tables_md}\n"
@@ -463,7 +520,7 @@ def main() -> int:
     reports_dir.mkdir(parents=True, exist_ok=True)
     report_file = reports_dir / f"weekend_briefing_{now_bj.strftime('%Y%m%d')}.md"
     report_file.write_text(full_report_md, encoding="utf-8")
-    logger.info("Saved weekend briefing to %s", report_file)
+    logger.info("Saved weekend briefing to %s (%d chars)", report_file, len(full_report_md))
 
     cfg = get_config()
     sender = EmailSender(cfg)
