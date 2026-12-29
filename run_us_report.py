@@ -1609,7 +1609,7 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
                     model=model_name,
                     messages=[{"role": "user", "content": prompt}],
                     api_key=api_key,
-                    timeout=90,
+                    timeout=65,
                 )
                 content = (resp.choices[0].message.content or "").strip()
                 if content:
@@ -1735,9 +1735,15 @@ def main() -> int:
     if sender._is_email_configured():
         if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
             return 0
-        ok = sender.send_to_email(content=full_report_md, subject=subject)
+        ok = False
+        for smtp_try in range(1, 4):
+            ok = sender.send_to_email(content=full_report_md, subject=subject)
+            if ok:
+                break
+            logger.warning("SMTP send attempt %d/3 failed for %s; retrying in 4s...", smtp_try, edition_cn)
+            time.sleep(4)
         if not ok:
-            logger.error("Failed to send %s email!", edition_cn)
+            logger.error("Failed to send %s email after 3 attempts!", edition_cn)
             return 1
         logger.info("Successfully sent email with subject: %s", subject)
     else:
