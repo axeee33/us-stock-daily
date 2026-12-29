@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import ssl
 import time
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
@@ -33,6 +34,8 @@ from zoneinfo import ZoneInfo
 import litellm
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 import yfinance as yf
 
 from src.config import get_config, setup_env
@@ -207,7 +210,34 @@ def _preload_tencent_us_quotes(symbols: List[str]) -> None:
         logger.warning("Tencent US reference preload skipped (non-fatal): %s", exc)
 
 
-def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) -> Dict[str, Any]:
+def _make_tolerant_session() -> requests.Session:
+    class _TolerantSSLAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args: Any, **kwargs: Any) -> Any:
+            ctx = create_urllib3_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            kwargs["ssl_context"] = ctx
+            return super().init_poolmanager(*args, **kwargs)
+
+        def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> Any:
+            ctx = create_urllib3_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            proxy_kwargs["ssl_context"] = ctx
+            return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+    s = requests.Session()
+    s.mount("https://", _TolerantSSLAdapter(max_retries=2))
+    return s
+
+
+_HTTP_SESSION = _make_tolerant_session()
+
+
+def fetch_symbol_snapshot(
+    symbol: str,
+    edition: str,
+    fetch_news: bool = True,
+    target_date: Optional[dt.date] = None,
+) -> Dict[str, Any]:
     """拉取日线技术指标 + 5分钟级盘前/盘中/盘后精确切分（双源核验昨收 + 严格基准对齐）"""
     out: Dict[str, Any] = {"symbol": symbol, "ok": False}
     try:
@@ -275,12 +305,20 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
         if hist_d.empty:
             return out
 
+        # 若指定了目标交易日（如次日盘前已开启后回补上一日收盘/盘前），截断晚于 target_date 的未完成新日线
+        if target_date is not None:
+            keep_mask = [pd.Timestamp(x).date() <= target_date for x in hist_d.index]
+            if any(keep_mask):
+                hist_d = hist_d[keep_mask].copy()
+
         # 2) 遍历 5m 历史自动补齐 Yahoo 1D 漏掉的近期交易日（彻底防止 prev_close 跨日错位）
         if hist_5m is not None and not hist_5m.empty:
             existing_dates = {pd.Timestamp(x).date() for x in hist_d.index}
             min_existing = min(existing_dates)
             added_any = False
             for d_5m in sorted({ts.date() for ts in hist_5m.index}):
+                if target_date is not None and d_5m > target_date:
+                    continue
                 if d_5m >= min_existing and d_5m not in existing_dates:
                     patched_day = _resolve_intraday_regular_bar(d_5m)
                     if patched_day:
@@ -396,7 +434,19 @@ def fetch_symbol_snapshot(symbol: str, edition: str, fetch_news: bool = True) ->
         )
 
         if hist_5m is not None and not hist_5m.empty:
-            latest_session_date = hist_5m.index[-1].date()
+            if target_date is not None:
+                avail_dates = sorted({ts.date() for ts in hist_5m.index if ts.date() <= target_date})
+                latest_session_date = target_date if target_date in avail_dates else (avail_dates[-1] if avail_dates else hist_5m.index[-1].date())
+            elif edition == "postmarket":
+                intra_dates = sorted({ts.date() for ts in hist_5m.index if dt.time(9, 30) <= ts.time() < dt.time(16, 0)})
+                if last_bar_date in intra_dates:
+                    latest_session_date = last_bar_date
+                elif intra_dates:
+                    latest_session_date = intra_dates[-1]
+                else:
+                    latest_session_date = hist_5m.index[-1].date()
+            else:
+                latest_session_date = hist_5m.index[-1].date()
             day_bars = hist_5m[hist_5m.index.date == latest_session_date]
 
             pre_bars = day_bars[(day_bars.index.time >= dt.time(4, 0)) & (day_bars.index.time < dt.time(9, 30))]
@@ -540,7 +590,7 @@ def fetch_google_news_rss(query: str, max_items: int = 8, max_age_hours: int = 3
     now_utc = dt.datetime.now(dt.timezone.utc)
     cutoff_utc = now_utc - dt.timedelta(hours=max_age_hours)
     try:
-        resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        resp = _HTTP_SESSION.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0", "Connection": "close"})
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
         for item in root.findall(".//item")[: max_items * 2]:
@@ -1157,7 +1207,8 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
     _preload_tencent_us_quotes(all_equity_syms)
 
     logger.info("Fetching macro & cross-asset indicators...")
-    macro_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=False)) for sym, name in MACRO_TICKERS]
+    t_date = session_date if (edition == "postmarket" or session_date < now_ny.date()) else None
+    macro_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=False, target_date=t_date)) for sym, name in MACRO_TICKERS]
     spy_snap = next((s for sym, _, s in macro_snaps if sym == "SPY" and s.get("ok")), {})
     spy_ref_chg = (
         spy_snap.get("pre_chg_pct")
@@ -1166,12 +1217,12 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
     )
 
     logger.info("Fetching core ETFs/ETNs (QQQ, SOXX, SOXL, SOXS, GDXU, GDXD)...")
-    core_snaps = [(sym, name, tag, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name, tag in CORE_TICKERS]
+    core_snaps = [(sym, name, tag, fetch_symbol_snapshot(sym, edition, fetch_news=True, target_date=t_date)) for sym, name, tag in CORE_TICKERS]
 
     logger.info("Fetching 19 US Sector & Thematic ETFs...")
     sector_rows: List[Dict[str, Any]] = []
     for sym, name, group, kw in US_SECTOR_ETFS:
-        snap = fetch_symbol_snapshot(sym, edition, fetch_news=False)
+        snap = fetch_symbol_snapshot(sym, edition, fetch_news=False, target_date=t_date)
         if not snap.get("ok"):
             continue
         active_chg = (
@@ -1208,10 +1259,10 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
     )
 
     logger.info("Fetching SOXX top weighted semiconductor stocks...")
-    soxx_snaps = [(sym, name, weight, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name, weight in SOXX_WEIGHT_TICKERS]
+    soxx_snaps = [(sym, name, weight, fetch_symbol_snapshot(sym, edition, fetch_news=True, target_date=t_date)) for sym, name, weight in SOXX_WEIGHT_TICKERS]
 
     logger.info("Fetching Gold Miners top holdings (NEM, AEM, WPM)...")
-    miner_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=True)) for sym, name in GOLD_MINER_WEIGHTS]
+    miner_snaps = [(sym, name, fetch_symbol_snapshot(sym, edition, fetch_news=True, target_date=t_date)) for sym, name in GOLD_MINER_WEIGHTS]
 
     extra_war_room_snaps: List[Tuple[str, str, str, str, Dict[str, Any]]] = []
     panic_info: Dict[str, Any] = {}
@@ -1219,7 +1270,7 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
     if edition == "postmarket":
         logger.info("Fetching GLD benchmark & Cboe/Live Panic Thermometer...")
         extra_war_room_snaps = [
-            (sym, name, pillar, bench, fetch_symbol_snapshot(sym, edition, fetch_news=False))
+            (sym, name, pillar, bench, fetch_symbol_snapshot(sym, edition, fetch_news=False, target_date=t_date))
             for sym, name, pillar, bench in WAR_ROOM_EXTRA_TICKERS
         ]
         vix_snap = next((s for sym, _, s in macro_snaps if sym == "^VIX" and s.get("ok")), {})
@@ -1623,11 +1674,14 @@ def main() -> int:
     parser.add_argument("--force-run", action="store_true", help="跳过交易日与美东小时门控强制运行")
     parser.add_argument("--allow-duplicate", action="store_true", help="允许在同一交易时段重复发送相同主题邮件")
     parser.add_argument("--check-ny-hour", type=int, default=None, help="仅当美东当前小时匹配时执行（DST双cron防重）")
+    parser.add_argument("--target-date", type=str, default=None, help="指定回补交易日期 YYYY-MM-DD（默认自动推断当期交易日）")
     args = parser.parse_args()
 
     now_ny = dt.datetime.now(NY_TZ)
     now_bj = dt.datetime.now(BJ_TZ)
-    if args.edition == "postmarket" and now_ny.hour < 7:
+    if args.target_date:
+        session_date = dt.date.fromisoformat(args.target_date.strip())
+    elif args.edition == "postmarket" and now_ny.hour < 7:
         session_date = (now_ny - dt.timedelta(hours=8)).date()
     else:
         session_date = now_ny.date()
