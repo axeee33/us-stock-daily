@@ -17,6 +17,7 @@ import email.utils
 import logging
 import os
 import re
+import ssl
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,6 +28,8 @@ from zoneinfo import ZoneInfo
 import litellm
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 import yfinance as yf
 
 from src.config import get_config, setup_env
@@ -214,7 +217,22 @@ def fetch_google_rss(query: str, lang: str = "en", max_items: int = 8, max_age_h
     cutoff_utc = now_utc - dt.timedelta(hours=max_age_hours)
     ranked: List[Tuple[int, float, str]] = []
     try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=14)
+        class _TolerantSSL(HTTPAdapter):
+            def init_poolmanager(self, *a: Any, **kw: Any) -> Any:
+                ctx = create_urllib3_context()
+                ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+                kw["ssl_context"] = ctx
+                return super().init_poolmanager(*a, **kw)
+
+            def proxy_manager_for(self, proxy: str, **kw: Any) -> Any:
+                ctx = create_urllib3_context()
+                ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+                kw["ssl_context"] = ctx
+                return super().proxy_manager_for(proxy, **kw)
+
+        sess = requests.Session()
+        sess.mount("https://", _TolerantSSL(max_retries=2))
+        resp = sess.get(url, headers={"User-Agent": "Mozilla/5.0", "Connection": "close"}, timeout=14)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
         for item in root.findall(".//item")[: max_items * 2]:
