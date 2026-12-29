@@ -21,6 +21,9 @@ concurrency:
   group: us-stock-postmarket
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   report:
     runs-on: ubuntu-latest
@@ -116,6 +119,7 @@ jobs:
           pip install -r dsa/requirements.txt
           python -c "import litellm" || pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0"
           cp custom/run_us_report.py dsa/run_us_report.py
+          [ -f custom/oi_history.json ] && cp custom/oi_history.json dsa/oi_history.json || true
 
       - name: 生成并推送收盘日报
         if: steps.dedup.outputs.skip != 'true'
@@ -146,6 +150,21 @@ jobs:
             EXTRA_ARGS="$EXTRA_ARGS --allow-duplicate"
           fi
           python run_us_report.py --edition postmarket $EXTRA_ARGS
+
+      - name: 保存期权未平仓历史快照 (oi_history.json)
+        if: steps.dedup.outputs.skip != 'true'
+        run: |
+          if [ -f dsa/oi_history.json ]; then
+            cp dsa/oi_history.json custom/oi_history.json
+            cd custom
+            if ! git diff --quiet oi_history.json 2>/dev/null || [ -n "$(git status --porcelain oi_history.json)" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add oi_history.json
+              git commit -m "[skip ci] chore(data): update daily options OI snapshot" || true
+              git push origin HEAD:main || true
+            fi
+          fi
 
       - name: 归档报告产物
         uses: actions/upload-artifact@v6
