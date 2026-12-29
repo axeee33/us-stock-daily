@@ -694,6 +694,91 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     return any(k in msg for k in ("503", "429", "unavailable", "overloaded", "timeout", "timed out", "rate", "resource_exhausted", "connection"))
 
 
+def _validate_cn_output(content: str) -> Tuple[bool, str]:
+    if len(content) < 600:
+        return False, f"output too short ({len(content)} chars)"
+    if "决策卡" not in content:
+        return False, "missing 30s decision card section"
+    if content.count("### ") < 3:
+        return False, "missing required markdown sections"
+    return True, "ok"
+
+
+def _call_model_pool_with_backoff(
+    prompt: str,
+    models_to_try: List[str],
+    gemini_api_key: Optional[str],
+    validator: Any,
+) -> Tuple[str, str]:
+    """2轮阶梯退避强模型池重试（Round 1: 10s 间隔 -> 冷却 25s -> Round 2: 15s 间隔），彻底失败后才降级 lite，并支持自动接入 DEEPSEEK_API_KEY 跨厂强兜底"""
+    deepseek_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    deepseek_model = (os.getenv("DEEPSEEK_MODEL") or "deepseek/deepseek-flash").strip()
+
+    strong_models = [m for m in models_to_try if "lite" not in m.lower()]
+    lite_models = [m for m in models_to_try if "lite" in m.lower()]
+    if deepseek_key and deepseek_model not in strong_models:
+        insert_pos = min(2, len(strong_models))
+        strong_models.insert(insert_pos, deepseek_model)
+
+    litellm.drop_params = True
+    last_err: Optional[Exception] = None
+
+    # 2 轮强模型池阶梯退避（宁可多等半分钟跨过 503 尖峰，也不轻易滑落到 flash-lite）
+    round_configs = [
+        (1, 10, 75),  # (round_no, step_sleep_sec, timeout_sec)
+        (2, 15, 85),
+    ]
+    for r_no, step_sleep, req_timeout in round_configs:
+        if r_no == 2:
+            logger.info("Round 1 strong-model pool exhausted; cooling down 25s before Round 2 retry...")
+            time.sleep(25)
+        for idx_m, model_name in enumerate(strong_models):
+            key_for_model = deepseek_key if model_name.startswith("deepseek/") else gemini_api_key
+            try:
+                logger.info("Calling strong LLM [Round %d/2]: %s ...", r_no, model_name)
+                resp = litellm.completion(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    api_key=key_for_model,
+                    timeout=req_timeout,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                ok_q, reason = validator(content)
+                if ok_q:
+                    return content, model_name
+                logger.warning("Quality gate rejected %s (Round %d): %s", model_name, r_no, reason)
+                last_err = RuntimeError(f"Quality gate rejected {model_name}: {reason}")
+            except Exception as exc:
+                logger.warning("Strong model %s failed (Round %d): %s", model_name, r_no, exc)
+                last_err = exc
+                if idx_m < len(strong_models) - 1 and _is_retryable_llm_error(exc):
+                    time.sleep(step_sleep)
+
+    # 仅在 2 轮强模型全部不可用后，才启用轻量保底模型（确保日报永不断更）
+    for model_name in lite_models:
+        for attempt in range(1, 3):
+            try:
+                logger.info("Calling fallback lite LLM: %s (attempt %d/2)...", model_name, attempt)
+                resp = litellm.completion(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    api_key=gemini_api_key,
+                    timeout=65,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                ok_q, reason = validator(content)
+                if ok_q or attempt == 2:
+                    if content:
+                        return content, model_name
+                logger.warning("Quality gate warning on fallback %s: %s", model_name, reason)
+            except Exception as exc:
+                logger.warning("Fallback model %s attempt %d failed: %s", model_name, attempt, exc)
+                last_err = exc
+                if attempt < 2 and _is_retryable_llm_error(exc):
+                    time.sleep(10)
+    raise RuntimeError(f"All configured LLM models failed after 2-round backoff. Last error: {last_err}")
+
+
 def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str:
     cfg = get_config()
     primary_model = cfg.litellm_model or "gemini/gemini-4-hydrogen"
@@ -732,30 +817,8 @@ def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str
 
 {llm_context}"""
 
-    litellm.drop_params = True
-    last_err: Optional[Exception] = None
-    for idx_m, model_name in enumerate(models_to_try):
-        max_attempts = 2 if idx_m < len(models_to_try) - 1 else 1
-        for attempt in range(1, max_attempts + 1):
-            try:
-                logger.info("Calling LLM model: %s (attempt %d/%d)...", model_name, attempt, max_attempts)
-                resp = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_key=api_key,
-                    timeout=65,
-                )
-                content = (resp.choices[0].message.content or "").strip()
-                if content:
-                    return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 注：A股红涨(🔴)绿跌(🟢)，仅供投研参考，不构成投资建议。*"
-            except Exception as exc:
-                logger.warning("Model %s attempt %d failed: %s", model_name, attempt, exc)
-                last_err = exc
-                if attempt < max_attempts and _is_retryable_llm_error(exc):
-                    time.sleep(5)
-                    continue
-                break
-    raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
+    content, model_name = _call_model_pool_with_backoff(prompt, models_to_try, api_key, _validate_cn_output)
+    return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 注：A股红涨(🔴)绿跌(🟢)，仅供投研参考，不构成投资建议。*"
 
 
 def is_email_already_delivered(subject: str, min_sent_utc: dt.datetime) -> bool:
