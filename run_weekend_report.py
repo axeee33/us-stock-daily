@@ -12,8 +12,10 @@ v2 升级亮点：
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import email.utils
+import io
 import logging
 import os
 import re
@@ -313,6 +315,135 @@ def fetch_sina_weekend_telegraph(now_bj: dt.datetime) -> List[str]:
     return collected[:40]
 
 
+def _safe_int(val: Any) -> int:
+    try:
+        return int(float(str(val).strip().replace(",", "")))
+    except Exception:
+        return 0
+
+
+def fetch_cftc_cot_futures() -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    直连美国 CFTC 官方每周持仓报告（COT）：
+    - 商品细分类 (f_disagg.txt): COMEX 黄金 (088691)、COMEX 白银 (084691) -> 总未平仓(OI) & 对冲基金(Managed Money)净多空及周变动
+    - 金融期货类 (FinFutWk.txt): 纳指100期货 (209742)、标普500期货 (13874A) -> 总未平仓(OI) & 杠杆对冲基金(Leveraged Funds) / 机构资管净多空及周变动
+    """
+    class _TolerantSSL(HTTPAdapter):
+        def init_poolmanager(self, *a: Any, **kw: Any) -> Any:
+            ctx = create_urllib3_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            kw["ssl_context"] = ctx
+            return super().init_poolmanager(*a, **kw)
+
+        def proxy_manager_for(self, proxy: str, **kw: Any) -> Any:
+            ctx = create_urllib3_context()
+            ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            kw["ssl_context"] = ctx
+            return super().proxy_manager_for(proxy, **kw)
+
+    sess = requests.Session()
+    sess.mount("https://", _TolerantSSL(max_retries=2))
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/plain,*/*",
+    }
+
+    results: List[Dict[str, Any]] = []
+    report_date = ""
+
+    # 1. 金融期货 (FinFutWk.txt): 纳指100(209742) & 标普500(13874A)
+    fin_targets = {"209742": ("纳指100期货", "NQ=F"), "13874A": ("标普500期货", "ES=F")}
+    try:
+        r_fin = sess.get("https://www.cftc.gov/dea/newcot/FinFutWk.txt", headers=hdrs, timeout=15)
+        if r_fin.status_code == 200:
+            found_fin: Dict[str, Dict[str, Any]] = {}
+            for row in csv.reader(io.StringIO(r_fin.text)):
+                if len(row) < 34:
+                    continue
+                code = row[3].strip()
+                if code not in fin_targets:
+                    continue
+                rdate = row[2].strip()
+                if rdate > report_date:
+                    report_date = rdate
+                oi = _safe_int(row[7])
+                oi_chg = _safe_int(row[24])
+                lev_net = _safe_int(row[14]) - _safe_int(row[15])
+                lev_net_chg = _safe_int(row[31]) - _safe_int(row[32])
+                am_net = _safe_int(row[11]) - _safe_int(row[12])
+                am_net_chg = _safe_int(row[28]) - _safe_int(row[29])
+                name, sym = fin_targets[code]
+                found_fin[code] = {
+                    "name": name,
+                    "sym": sym,
+                    "oi": oi,
+                    "oi_chg": oi_chg,
+                    "fund_label": "杠杆基金",
+                    "fund_net": lev_net,
+                    "fund_net_chg": lev_net_chg,
+                    "am_net": am_net,
+                    "am_net_chg": am_net_chg,
+                    "report_date": rdate,
+                }
+            for code in ("209742", "13874A"):
+                if code in found_fin:
+                    results.append(found_fin[code])
+    except Exception as exc:
+        logger.warning("CFTC FinFutWk fetch failed: %s", exc)
+
+    # 2. 商品细分类 (f_disagg.txt): COMEX黄金(088691) & COMEX白银(084691)
+    com_targets = {"088691": ("COMEX黄金", "GC=F"), "084691": ("COMEX白银", "SI=F")}
+    try:
+        r_com = sess.get("https://www.cftc.gov/dea/newcot/f_disagg.txt", headers=hdrs, timeout=15)
+        if r_com.status_code == 200:
+            found_com: Dict[str, Dict[str, Any]] = {}
+            for row in csv.reader(io.StringIO(r_com.text)):
+                if len(row) < 64:
+                    continue
+                code = row[3].strip()
+                if code not in com_targets:
+                    continue
+                rdate = row[2].strip()
+                if rdate > report_date:
+                    report_date = rdate
+                oi = _safe_int(row[7])
+                oi_chg = _safe_int(row[55])
+                mm_net = _safe_int(row[13]) - _safe_int(row[14])
+                mm_net_chg = _safe_int(row[61]) - _safe_int(row[62])
+                name, sym = com_targets[code]
+                found_com[code] = {
+                    "name": name,
+                    "sym": sym,
+                    "oi": oi,
+                    "oi_chg": oi_chg,
+                    "fund_label": "对冲基金",
+                    "fund_net": mm_net,
+                    "fund_net_chg": mm_net_chg,
+                    "am_net": None,
+                    "am_net_chg": None,
+                    "report_date": rdate,
+                }
+            for code in ("088691", "084691"):
+                if code in found_com:
+                    results.append(found_com[code])
+    except Exception as exc:
+        logger.warning("CFTC f_disagg fetch failed: %s", exc)
+
+    return report_date, results
+
+
+def _classify_cot_signal(oi_chg: int, fund_net: int, fund_net_chg: int) -> str:
+    if oi_chg > 0 and fund_net_chg > 0:
+        return "🟢 增仓+基金加多（多头延续）"
+    if oi_chg > 0 and fund_net_chg < 0:
+        return "🔴 增仓+基金加空（空头加码）"
+    if oi_chg < 0 and fund_net_chg > 0:
+        return "🟡 减仓+空头回补（反弹待确认）"
+    if oi_chg < 0 and fund_net_chg < 0:
+        return "⚠️ 减仓+多头获利离场"
+    return "⚪ 筹码平稳"
+
+
 def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
     logger.info("Fetching Monday morning futures & cross-asset reaction...")
     futures_rows = [(sym, name, fetch_cross_asset_quote(sym, now_bj, fetch_news=False)) for sym, name in MONDAY_FUTURES_AND_CROSS_ASSETS]
@@ -322,6 +453,9 @@ def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
         (sym, name, fetch_cross_asset_quote(sym, now_bj, fetch_news=(sym in ("QQQ", "SOXX", "NVDA", "AMD", "AVGO", "MU", "TSM"))))
         for sym, name in FRIDAY_WATCHLIST_BENCHMARKS
     ]
+
+    logger.info("Fetching CFTC official COT futures open interest & fund positioning...")
+    cot_date, cot_rows = fetch_cftc_cot_futures()
 
     logger.info("Fetching weekend 64h Sina 7x24 telegraph & verified RSS...")
     sina_weekend = fetch_sina_weekend_telegraph(now_bj)
@@ -359,6 +493,23 @@ def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
         c5 = f"{q['chg_5d_pct']:+.1f}%" if q.get("chg_5d_pct") is not None else "—"
         lines.append(f"| **`{sym}`** {name} | **{q['fri_close']}** | {fmt_us_pct(q['fri_chg_pct'])} | {c5} |")
     lines.append("")
+
+    if cot_rows:
+        lines.append(f"## 三、 CFTC 官方期货未平仓量与机构筹码（COT周报 · 截至 {cot_date}）")
+        lines.append("| 期货品种 | 总未平仓(OI) | OI周变动 | 对冲/杠杆基金净仓 | 基金周变动 | 筹码动向定性 |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :--- |")
+        am_notes: List[str] = []
+        for r in cot_rows:
+            sig = _classify_cot_signal(r["oi_chg"], r["fund_net"], r["fund_net_chg"])
+            lines.append(
+                f"| **{r['name']}** (`{r['sym']}`) | **{r['oi']:,}** | {r['oi_chg']:+,} | "
+                f"**{r['fund_net']:+,}** | {r['fund_net_chg']:+,} | {sig} |"
+            )
+            if r.get("am_net") is not None:
+                am_notes.append(f"`{r['name']}` 机构资管净多 **{r['am_net']:+,}** ({r['am_net_chg']:+,})")
+        if am_notes:
+            lines.append(f"\n> 🏦 **长线资管对照**：{' ｜ '.join(am_notes)}（注：季月交割周总 OI 骤降通常为换月所致，结合基金净仓方向判读）")
+        lines.append("")
 
     data_tables_md = "\n".join(lines)
 
@@ -425,7 +576,7 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
 ### 🇺🇸 二、 海外宏观与美股核心标的（QQQ · 半导体 · 金矿）周末情报
 - **宏观与新板块线索**：简评美联储/关税/地缘与是否有新美股板块获周末催化（2~3条，带来源）。
 - **半导体（`SOXX`/`SOXL`/`SOXS`）**：汇总芯片权重股周末核心新闻，结合早盘期货定调周初节奏。
-- **黄金金矿（`GC=F`/`GDXU`/`GDXD`） & `QQQ`**：简要点出周初多空逻辑与锚点。
+- **黄金金矿（`GC=F`/`GDXU`/`GDXD`） & `QQQ`**：结合【第三节：CFTC 官方期货未平仓量与机构筹码（COT）】里黄金与纳指总持仓(OI)增减及对冲基金净多空动向，简要点出周初多空逻辑与锚点。
 
 ### 📅 三、 本周中美重磅日历与波动雷区
 - 按时间顺序列出本周最需警惕的 **3~5 个**宏观数据、会议、财报或休市节点。
