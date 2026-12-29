@@ -1129,6 +1129,243 @@ def _evaluate_intraday_candidate(
     }
 
 
+def _classify_price_oi_quadrant(
+    price_chg_pct: Optional[float],
+    oi_chg_pct: Optional[float],
+) -> str:
+    """约翰·墨菲经典《价-量-持仓(OI)》四象限定性"""
+    if oi_chg_pct is None or price_chg_pct is None:
+        return "⚪ 首日建档（次日算ΔOI）"
+    if price_chg_pct > 0.25 and oi_chg_pct > 1.0:
+        return "🟢 增仓上行（多头真推进）"
+    if price_chg_pct > 0.25 and oi_chg_pct < -1.0:
+        return "⚠️ 减仓上行（空平虚涨）"
+    if price_chg_pct < -0.25 and oi_chg_pct > 1.0:
+        return "🔴 增仓下行（空头真施压）"
+    if price_chg_pct < -0.25 and oi_chg_pct < -1.0:
+        return "💡 减仓下行（多杀多出清）"
+    return "⚪ 持仓平稳（存量换手）"
+
+
+def _compute_max_pain(calls_df: pd.DataFrame, puts_df: pd.DataFrame, spot: float) -> Optional[float]:
+    """计算主力到期日的最大痛点（Max Pain）行权价"""
+    try:
+        c_map = calls_df.groupby("strike")["openInterest"].sum().to_dict() if not calls_df.empty else {}
+        p_map = puts_df.groupby("strike")["openInterest"].sum().to_dict() if not puts_df.empty else {}
+        strikes = sorted(
+            k for k in (set(c_map.keys()) | set(p_map.keys()))
+            if spot * 0.80 <= float(k) <= spot * 1.20
+        )
+        if not strikes:
+            return None
+        best_k = None
+        best_pain = float("inf")
+        for s_test in strikes:
+            pain = 0.0
+            for k, oi in c_map.items():
+                if s_test > k and oi > 0:
+                    pain += (s_test - k) * oi
+            for k, oi in p_map.items():
+                if k > s_test and oi > 0:
+                    pain += (k - s_test) * oi
+            if pain < best_pain:
+                best_pain = pain
+                best_k = float(s_test)
+        return round(best_k, 2) if best_k is not None else None
+    except Exception:
+        return None
+
+
+def _fmt_oi_short(val: int) -> str:
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 10_000:
+        return f"{val / 10_000:.1f}万"
+    return f"{val:,}"
+
+
+def build_options_oi_markdown(
+    snap_by_sym: Dict[str, Dict[str, Any]],
+    session_date: dt.date,
+    history_path: Optional[Path] = None,
+) -> str:
+    """
+    采集核心标的（QQQ / SOXX / SOXL / GDX / NVDA）近 3 周主力期权未平仓量（Open Interest）：
+    - 输出支撑墙(Put Wall) / 压力墙(Call Wall) / 最大痛点(Max Pain) / PCR-OI / 较上日ΔOI / 价仓四象限
+    - 自动读写 oi_history.json 持久化前日快照，从次日起精准计算逐日增仓/减仓信号
+    """
+    oi_targets: List[Tuple[str, str]] = [
+        ("QQQ", "纳指100"),
+        ("SOXX", "半导体ETF"),
+        ("SOXL", "3X多半导体"),
+        ("GDX", "金矿ETF"),
+        ("NVDA", "英伟达"),
+    ]
+    h_path = history_path or Path("oi_history.json")
+    history: Dict[str, Dict[str, Any]] = {}
+    if h_path.exists():
+        try:
+            history = json.loads(h_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed reading %s: %s", h_path, exc)
+
+    sess_iso = session_date.isoformat()
+    rows_out: List[str] = []
+    unusual_alerts: List[str] = []
+    updated_any = False
+
+    for sym, cn_name in oi_targets:
+        snap = snap_by_sym.get(sym) or {}
+        spot = float(snap.get("reg_close") or 0)
+        if spot <= 0:
+            continue
+        try:
+            tk = yf.Ticker(sym)
+            all_exps = list(tk.options or [])
+            if not all_exps:
+                continue
+            # 跳过已到期(<=session_date)合约，聚合未来 1~21 天内前 4 个主力到期日（避免 0DTE 与单周换月悬崖）
+            upcoming: List[str] = []
+            for e_str in all_exps:
+                try:
+                    ed = dt.date.fromisoformat(e_str)
+                    dte = (ed - session_date).days
+                    if 1 <= dte <= 21:
+                        upcoming.append(e_str)
+                except Exception:
+                    continue
+            if not upcoming:
+                upcoming = [e for e in all_exps if e > sess_iso][:2]
+            upcoming = upcoming[:4]
+            if not upcoming:
+                continue
+
+            agg_calls: List[pd.DataFrame] = []
+            agg_puts: List[pd.DataFrame] = []
+            primary_exp = upcoming[0]
+            primary_exp_oi = -1
+            primary_calls = pd.DataFrame()
+            primary_puts = pd.DataFrame()
+
+            for e_str in upcoming:
+                try:
+                    ch = tk.option_chain(e_str)
+                    cdf = ch.calls.copy() if ch.calls is not None else pd.DataFrame()
+                    pdf = ch.puts.copy() if ch.puts is not None else pd.DataFrame()
+                    if not cdf.empty:
+                        cdf["openInterest"] = pd.to_numeric(cdf["openInterest"], errors="coerce").fillna(0)
+                        cdf["volume"] = pd.to_numeric(cdf["volume"], errors="coerce").fillna(0)
+                        cdf["strike"] = pd.to_numeric(cdf["strike"], errors="coerce")
+                        cdf = cdf.dropna(subset=["strike"])
+                        agg_calls.append(cdf[["strike", "openInterest", "volume"]])
+                    if not pdf.empty:
+                        pdf["openInterest"] = pd.to_numeric(pdf["openInterest"], errors="coerce").fillna(0)
+                        pdf["volume"] = pd.to_numeric(pdf["volume"], errors="coerce").fillna(0)
+                        pdf["strike"] = pd.to_numeric(pdf["strike"], errors="coerce")
+                        pdf = pdf.dropna(subset=["strike"])
+                        agg_puts.append(pdf[["strike", "openInterest", "volume"]])
+                    exp_oi = int(cdf["openInterest"].sum() if not cdf.empty else 0) + int(pdf["openInterest"].sum() if not pdf.empty else 0)
+                    if exp_oi > primary_exp_oi:
+                        primary_exp_oi = exp_oi
+                        primary_exp = e_str
+                        primary_calls = cdf
+                        primary_puts = pdf
+                except Exception:
+                    continue
+
+            if not agg_calls and not agg_puts:
+                continue
+
+            c_all = pd.concat(agg_calls, ignore_index=True) if agg_calls else pd.DataFrame(columns=["strike", "openInterest", "volume"])
+            p_all = pd.concat(agg_puts, ignore_index=True) if agg_puts else pd.DataFrame(columns=["strike", "openInterest", "volume"])
+
+            c_by_k = c_all.groupby("strike", as_index=False)[["openInterest", "volume"]].sum() if not c_all.empty else c_all
+            p_by_k = p_all.groupby("strike", as_index=False)[["openInterest", "volume"]].sum() if not p_all.empty else p_all
+
+            total_call_oi = int(c_by_k["openInterest"].sum()) if not c_by_k.empty else 0
+            total_put_oi = int(p_by_k["openInterest"].sum()) if not p_by_k.empty else 0
+            total_oi = total_call_oi + total_put_oi
+            if total_oi <= 0:
+                continue
+
+            pcr_oi = round(total_put_oi / max(total_call_oi, 1), 2)
+
+            # Call Wall（上方压力墙）& Put Wall（下方支撑墙）限定在现价合理波动带内，防深度实值噪音
+            c_band = c_by_k[(c_by_k["strike"] >= spot * 0.985) & (c_by_k["strike"] <= spot * 1.18)]
+            p_band = p_by_k[(p_by_k["strike"] <= spot * 1.015) & (p_by_k["strike"] >= spot * 0.82)]
+            call_wall = round(float(c_band.loc[c_band["openInterest"].idxmax(), "strike"]), 1) if not c_band.empty and c_band["openInterest"].max() > 0 else None
+            put_wall = round(float(p_band.loc[p_band["openInterest"].idxmax(), "strike"]), 1) if not p_band.empty and p_band["openInterest"].max() > 0 else None
+            max_pain = _compute_max_pain(primary_calls, primary_puts, spot)
+
+            # 捕捉单行权价大资金新开仓异动（当日成交量 >= 3000 且 > 1.5x 存量OI）
+            for opt_type, df_k in [("Call", c_by_k), ("Put", p_by_k)]:
+                if df_k.empty:
+                    continue
+                near_k = df_k[(df_k["strike"] >= spot * 0.90) & (df_k["strike"] <= spot * 1.10)]
+                hot = near_k[(near_k["volume"] >= 3000) & (near_k["volume"] > near_k["openInterest"] * 1.5)]
+                if not hot.empty:
+                    top_h = hot.sort_values("volume", ascending=False).iloc[0]
+                    unusual_alerts.append(
+                        f"`{sym}` {opt_type}@{top_h['strike']:g}（日量 {int(top_h['volume']):,} vs 存量OI {int(top_h['openInterest']):,}）"
+                    )
+
+            # 对比历史前一日快照计算 ΔOI 与四象限
+            sym_hist = history.setdefault(sym, {})
+            prev_dates = sorted(d for d in sym_hist.keys() if d < sess_iso)
+            oi_chg_pct: Optional[float] = None
+            if prev_dates:
+                prev_oi = int((sym_hist.get(prev_dates[-1]) or {}).get("total_oi") or 0)
+                if prev_oi > 0:
+                    oi_chg_pct = round(((total_oi - prev_oi) / prev_oi) * 100.0, 1)
+
+            quadrant = _classify_price_oi_quadrant(snap.get("reg_chg_pct"), oi_chg_pct)
+            delta_str = f" ({oi_chg_pct:+.1f}%)" if oi_chg_pct is not None else ""
+            wall_str = f"{put_wall:g} / {call_wall:g}" if (put_wall and call_wall) else (f"{put_wall or '—'} / {call_wall or '—'}")
+            mp_str = f"{max_pain:g} ({primary_exp[5:]})" if max_pain else "—"
+
+            rows_out.append(
+                f"| **`{sym}`** | {wall_str} | {mp_str} | **{pcr_oi:.2f}** | {_fmt_oi_short(total_oi)}{delta_str} | {quadrant} |"
+            )
+
+            # 写入当日快照并保留最近 15 个交易日
+            sym_hist[sess_iso] = {
+                "total_oi": total_oi,
+                "call_oi": total_call_oi,
+                "put_oi": total_put_oi,
+                "pcr": pcr_oi,
+                "call_wall": call_wall,
+                "put_wall": put_wall,
+                "max_pain": max_pain,
+                "primary_exp": primary_exp,
+            }
+            for old_d in sorted(sym_hist.keys())[:-15]:
+                sym_hist.pop(old_d, None)
+            updated_any = True
+        except Exception as exc:
+            logger.warning("Options OI fetch failed for %s: %s", sym, exc)
+
+    if updated_any:
+        try:
+            h_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.info("Updated options OI history snapshot in %s (%s).", h_path, sess_iso)
+        except Exception as exc:
+            logger.warning("Failed saving %s: %s", h_path, exc)
+
+    if not rows_out:
+        return ""
+
+    md = [
+        "## 八、 核心标的期权未平仓墙 & 价仓四象限（近3周主力合约）",
+        "| 标的 | 支撑墙(Put) / 压力墙(Call) | 最大痛点(到期) | PCR(P/C) | 总未平仓 (ΔOI) | 价仓四象限定性 |",
+        "| :--- | :---: | :---: | :---: | :---: | :--- |",
+        *rows_out,
+    ]
+    if unusual_alerts:
+        md.append(f"\n> 🔥 **大单新开仓异动（日量 > 1.5×存量OI）**：{' ； '.join(unusual_alerts[:4])}")
+    md.append("> *注：OCC 每日盘前清算更新未平仓量(OI)，ΔOI 反映最新清算周期增减仓；Put/Call Wall 为近 3 周主力期权最大资金堆积防线。*")
+    return "\n".join(md)
+
+
 def fetch_same_day_premarket_digest(session_date: dt.date) -> str:
     """读取当日盘前日报的核心策略摘要（优先本地存档，云端无状态节点自动从 Gmail IMAP 读取），供收盘日报做诚实的“做对 vs 打脸”闭环复盘！"""
     date_str = session_date.strftime("%Y-%m-%d")
@@ -1481,6 +1718,10 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
         lines.append(build_leveraged_atr_markdown(snap_lookup))
         lines.append("")
         lines.append(build_intraday_buypoints_markdown(snap_lookup, panic_info))
+        oi_md = build_options_oi_markdown(snap_lookup, session_date)
+        if oi_md:
+            lines.append("")
+            lines.append(oi_md)
 
     data_tables_md = "\n".join(lines)
 
@@ -1590,8 +1831,8 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
 - **金矿**：复盘期金 `GC=F` 与 `GDX/NEM/AEM/WPM`（重点高亮盘后异动股如 `NEM`）及次日观察位。
 - **纳指 `QQQ`**：1 句话给出次日支撑/阻力分水岭。
 
-### ⏱️ 三、 昨夜未盯盘 5m 买点 & 情绪温度计速评
-- 用 **3~4 句话**高度浓缩点评黑匣子捕捉到的真/假买点规律（不逐字复述表格内容）以及期权温度计（`VIX`、`VIX/VIX3M`、`Put/Call`、`DIX`）给出的短线赔率结论。
+### ⏱️ 三、 昨夜未盯盘 5m 买点、期权持仓墙 & 情绪温度计速评
+- 用 **4~5 句话**高度浓缩点评：（1）黑匣子捕捉到的真/假买点规律（不逐字复述表格）；（2）结合【第八节：期权未平仓墙 & 价仓四象限】，点出 `QQQ`/`SOXX`/`GDX` 的 Put/Call Wall 真实防线以及今日属于“增仓真趋势”还是“减仓虚动作”；（3）结合期权温度计（`VIX`、`VIX/VIX3M`、`Put/Call`、`DIX`）给出短线赔率结论。
 
 ### 📰 四、 当日核心催化新闻精粹（精选 5~6 条）
 - 格式：`- **[MM-DD HH:MM ET | 来源]** 中文精要 → 映射 `代码``。"""
