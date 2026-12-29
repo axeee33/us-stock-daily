@@ -2,13 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 A股收盘日报生成器（每个交易日 15:15 北京时间自动运行）
-采集维度：
-1. 核心指数收盘表现（上证、深证、创业板、科创50、沪深300、上证50等）
-2. 全市场量能与宽度（两市总成交额、涨跌家数、涨停/跌停家数）
-3. 行业板块异动榜（领涨/领跌行业、换手率、涨跌比、领涨龙头股）—— 东财 + 新浪双源兜底
-4. 概念题材异动榜（自动过滤非题材标签，提取真正题材主线与领涨龙头）
-5. 两市成交额 Top 10 大资金主战场个股表现
-6. 全天盘中异动电报与政策/行业要闻（新浪 7x24 实时快讯多页回溯 + Google News 中文财经 RSS）
+v2 升级亮点：
+1. 全海外云端直连零封锁：财联社(CLS) + 腾讯(QQ) + 同花顺(THS) + 新浪新版四重容错，彻底告别东财海外断连导致的 N/A 与证监会冷门旧分类！
+2. 完整全市场宽度：沪深两市真实成交额 + 上涨/下跌/平盘/涨停/跌停家数 + 市场平均涨跌幅，严禁大模型编造缺失数值。
+3. 紧凑高密度排版：顶部【⚡ 30秒一屏决策卡】+ 手机友好 5~6 列核心表格，总字数精炼可控。
+4. 可靠大模型重试链：主力免费模型遇 503/429 先退避重试，再优雅降级，大幅降低掉到 flash-lite 概率。
+5. 严格新闻溯源与新鲜度门控：每条新闻带精确发布时间与媒体来源，自动剔除 >36 小时旧闻。
 """
 from __future__ import annotations
 
@@ -18,20 +17,20 @@ import email.utils
 import logging
 import os
 import re
-import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
+import litellm
 import pandas as pd
 import requests
-import litellm
 
+from data_provider.base import DataFetcherManager
 from src.config import get_config, setup_env
 from src.notification_sender.email_sender import EmailSender
-from data_provider.base import DataFetcherManager
 
 setup_env()
 if os.getenv("GITHUB_ACTIONS") != "true" and os.getenv("USE_PROXY", "false").lower() == "true":
@@ -51,12 +50,19 @@ BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 # 剔除非实质题材的统计类概念标签
 NOISE_CONCEPT_KEYWORDS = (
-    "昨日连板", "昨日涨停", "昨日触板", "百元股", "融资融券", "转融券",
-    "沪股通", "深股通", "MSCI", "富时罗素", "标普道琼斯", "HS300", "上证50",
-    "上证180", "中证500", "央视50", "机构重仓", "基金重仓", "社保重仓",
-    "QFII重仓", "预盈预增", "预亏预减", "高送转", "低价股", "微盘股", "破净股",
-    "注册制次新", "次新股", "茅指数", "宁组合", "AB股", "AH股", "B股",
+    "昨日连板", "昨日涨停", "昨日触板", "昨日首板", "今日涨停", "百元股", "融资融券", "转融券",
+    "沪股通", "深股通", "MSCI", "富时罗素", "标普道琼斯", "HS300", "上证50", "标普概念",
+    "上证180", "中证500", "央视50", "机构重仓", "基金重仓", "社保重仓", "证金持股",
+    "QFII重仓", "预盈预增", "预亏预减", "高送转", "低价股", "微盘股", "破净股", "ST板块",
+    "注册制次新", "次新股", "茅指数", "宁组合", "AB股", "AH股", "B股", "深证100", "创业板综",
+    "含可转债", "标准普尔", "富时概念", "同花顺漂亮100", "百亿成交",
 )
+
+CLS_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Referer": "https://www.cls.cn/",
+    "Accept": "application/json, text/plain, */*",
+}
 
 
 def is_cn_trading_day(target_date: dt.date) -> bool:
@@ -72,11 +78,18 @@ def is_cn_trading_day(target_date: dt.date) -> bool:
 def fmt_cn_pct(val: Optional[float]) -> str:
     """A股红涨绿跌配色"""
     if val is None or pd.isna(val):
-        return "N/A"
+        return "—"
     v = float(val)
     sign = "+" if v > 0 else ""
     icon = "🔴" if v > 0 else ("🟢" if v < 0 else "⚪")
     return f"{icon} {sign}{v:.2f}%"
+
+
+def fmt_flow_yi(val_yi: Optional[float]) -> str:
+    if val_yi is None or pd.isna(val_yi):
+        return "—"
+    v = float(val_yi)
+    return f"{v:+.1f}亿"
 
 
 def fetch_all_cn_indices_tencent() -> List[Dict[str, Any]]:
@@ -130,134 +143,300 @@ def fetch_all_cn_indices_tencent() -> List[Dict[str, Any]]:
     return out
 
 
-def fetch_rich_industry_boards(top_n: int = 10, bot_n: int = 8) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """优先使用东财行业板块（含领涨股、涨跌家数、换手率），失败降级新浪行业板块"""
-    import akshare as ak
+def fetch_cn_market_breadth(indices: List[Dict[str, Any]], dm: DataFetcherManager) -> Dict[str, Any]:
+    """
+    获取全市场成交额与涨跌/涨停/跌停宽度：
+    1) 优先财联社海外直连 JSON 接口（rise_num / fall_num / flat_num / up_num涨停 / down_num跌停 / average_rise）
+    2) 兜底 DataFetcherManager.get_market_stats
+    3) 成交额优先用上证+深证指数精确合计（确保海内外永不丢失）
+    """
+    sh_sz_amt_yi = sum(
+        (i.get("amount", 0.0) / 1e8)
+        for i in indices
+        if i.get("code") in ("sh000001", "sz399001")
+    )
+    stats: Dict[str, Any] = {}
 
     try:
-        df = ak.stock_board_industry_name_em()
+        url = "https://x-quote.cls.cn/quote/index/home?app=CailianpressWeb&os=web&sv=7.7.5"
+        r = requests.get(url, headers=CLS_HEADERS, timeout=12)
+        if r.status_code == 200:
+            dis = (r.json().get("data") or {}).get("up_down_dis") or {}
+            rise_n = dis.get("rise_num")
+            fall_n = dis.get("fall_num")
+            if rise_n is not None and fall_n is not None and (int(rise_n) + int(fall_n)) > 500:
+                avg_r = dis.get("average_rise")
+                stats = {
+                    "up_count": int(rise_n),
+                    "down_count": int(fall_n),
+                    "flat_count": int(dis.get("flat_num") or 0),
+                    "limit_up_count": int(dis.get("up_num") or 0),
+                    "limit_down_count": int(dis.get("down_num") or 0),
+                    "avg_change_pct": round(float(avg_r) * 100.0, 2) if avg_r is not None else None,
+                    "source": "财联社",
+                }
+                logger.info(
+                    "Fetched A-share breadth from CLS: up=%d, down=%d, limit_up=%d, limit_down=%d",
+                    stats["up_count"],
+                    stats["down_count"],
+                    stats["limit_up_count"],
+                    stats["limit_down_count"],
+                )
+    except Exception as exc:
+        logger.warning("CLS market breadth fetch failed: %s", exc)
+
+    if not stats:
+        try:
+            fallback = dm.get_market_stats(purpose="market_review:cn") or {}
+            if fallback and (fallback.get("up_count") or fallback.get("down_count")):
+                stats = dict(fallback)
+                stats["source"] = "东财/兜底源"
+        except Exception as exc:
+            logger.warning("Fallback market stats failed: %s", exc)
+
+    if sh_sz_amt_yi > 0:
+        stats["total_amount"] = round(sh_sz_amt_yi, 1)
+    if stats and "up_count" not in stats:
+        stats["breadth_partial"] = True
+    return stats
+
+
+def _fetch_cls_plates(plate_type: str, top_n: int, bot_n: int, filter_noise: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """财联社行业/概念板块榜（海内外直连零封锁，含主力净流入、涨跌家数、板块涨停数与真实领涨龙头）"""
+    def _pull(rever: int) -> List[Dict[str, Any]]:
+        url = (
+            f"https://x-quote.cls.cn/web_quote/plate/plate_list?"
+            f"app=CailianpressWeb&os=web&rever={rever}&sv=7.7.5&type={plate_type}&way=change"
+        )
+        r = requests.get(url, headers=CLS_HEADERS, timeout=12)
+        r.raise_for_status()
+        items = (r.json().get("data") or {}).get("plate_data") or []
+        out: List[Dict[str, Any]] = []
+        for it in items:
+            name = str(it.get("secu_name") or "").strip()
+            if not name:
+                continue
+            if filter_noise and any(k in name for k in NOISE_CONCEPT_KEYWORDS):
+                continue
+            up_cnt = int(it.get("limit_up") or 0)
+            dn_cnt = int(it.get("limit_down") or 0)
+            if (up_cnt + dn_cnt) < 4:
+                continue
+            chg_raw = it.get("change")
+            if chg_raw is None:
+                continue
+            chg_pct = round(float(chg_raw) * 100.0, 2)
+            flow_raw = it.get("main_fund_diff")
+            flow_yi = round(float(flow_raw) / 1e8, 2) if flow_raw is not None else None
+            lu_num = int(it.get("limit_up_num") or 0)
+            fs = it.get("first_stock") or {}
+            leader = str(fs.get("secu_name") or "—").strip()
+            leader_chg_raw = fs.get("change")
+            leader_pct = round(float(leader_chg_raw) * 100.0, 2) if leader_chg_raw is not None else None
+            ud_str = f"{up_cnt}/{dn_cnt}" + (f" (涨停{lu_num})" if lu_num > 0 else "")
+            out.append(
+                {
+                    "name": name,
+                    "change_pct": chg_pct,
+                    "flow_yi": flow_yi,
+                    "metric": fmt_flow_yi(flow_yi),
+                    "up_down": ud_str,
+                    "leader": leader,
+                    "leader_pct": leader_pct,
+                }
+            )
+        return out
+
+    top_rows = _pull(rever=1)[:top_n]
+    bot_rows = _pull(rever=0)[:bot_n]
+    return top_rows, bot_rows
+
+
+def _fetch_qq_plates(board_type: str, top_n: int, bot_n: int, filter_noise: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """腾讯财经行业(hy)/概念(gn)板块排行（海内外极速直连兜底）"""
+    def _pull(direct: str, count: int) -> List[Dict[str, Any]]:
+        url = (
+            f"https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank?"
+            f"board_type={board_type}&sort_type=priceRatio&direct={direct}&offset=0&count={count}"
+        )
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+        r.raise_for_status()
+        items = (r.json().get("data") or {}).get("rank_list") or []
+        out: List[Dict[str, Any]] = []
+        for it in items:
+            name = str(it.get("name") or "").strip()
+            if not name:
+                continue
+            if filter_noise and any(k in name for k in NOISE_CONCEPT_KEYWORDS):
+                continue
+            try:
+                chg_pct = round(float(it.get("zdf") or 0), 2)
+            except Exception:
+                continue
+            zgb = str(it.get("zgb") or "—")
+            # 过滤极小样本杂波板块
+            if "/" in zgb:
+                try:
+                    tot_s = int(zgb.split("/")[1])
+                    if tot_s < 4:
+                        continue
+                except Exception:
+                    pass
+            zljlr = it.get("zljlr")
+            flow_yi = round(float(zljlr) / 1e4, 2) if zljlr not in (None, "") else None
+            lzg = it.get("lzg") or {}
+            leader = str(lzg.get("name") or "—").strip()
+            leader_pct = round(float(lzg["zdf"]), 2) if lzg.get("zdf") not in (None, "") else None
+            out.append(
+                {
+                    "name": name,
+                    "change_pct": chg_pct,
+                    "flow_yi": flow_yi,
+                    "metric": fmt_flow_yi(flow_yi) if flow_yi is not None else f"换手{it.get('hsl', '—')}%",
+                    "up_down": zgb,
+                    "leader": leader,
+                    "leader_pct": leader_pct,
+                }
+            )
+        return out
+
+    return _pull("down", max(top_n * 2, 20))[:top_n], _pull("up", max(bot_n * 2, 16))[:bot_n]
+
+
+def fetch_rich_industry_boards(top_n: int = 8, bot_n: int = 6) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """行业板块多源容错：1) 财联社行业 -> 2) 腾讯行业 -> 3) 同花顺行业 -> 4) 新浪新版行业"""
+    try:
+        top_r, bot_r = _fetch_cls_plates("industry", top_n=top_n, bot_n=bot_n, filter_noise=False)
+        if top_r and bot_r:
+            logger.info("Industry boards loaded from CLS (%d top / %d bot).", len(top_r), len(bot_r))
+            return top_r, bot_r, "财联社行业"
+    except Exception as exc:
+        logger.warning("CLS industry board failed (%s), trying Tencent...", exc)
+
+    try:
+        top_r, bot_r = _fetch_qq_plates("hy", top_n=top_n, bot_n=bot_n, filter_noise=False)
+        if top_r and bot_r:
+            logger.info("Industry boards loaded from Tencent (%d top / %d bot).", len(top_r), len(bot_r))
+            return top_r, bot_r, "腾讯行业"
+    except Exception as exc:
+        logger.warning("Tencent industry board failed (%s), trying THS...", exc)
+
+    try:
+        import akshare as ak
+        df = ak.stock_board_industry_summary_ths()
         if df is not None and not df.empty and "涨跌幅" in df.columns:
             df = df.copy()
             df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
             df = df.dropna(subset=["涨跌幅"])
 
-            def _extract(sub: pd.DataFrame) -> List[Dict[str, Any]]:
+            def _ext_ths(sub: pd.DataFrame) -> List[Dict[str, Any]]:
                 rows: List[Dict[str, Any]] = []
                 for _, r in sub.iterrows():
+                    flow_yi = float(r["净流入"]) if pd.notna(r.get("净流入")) else None
+                    up_c = int(r["上涨家数"]) if pd.notna(r.get("上涨家数")) else 0
+                    dn_c = int(r["下跌家数"]) if pd.notna(r.get("下跌家数")) else 0
                     rows.append(
                         {
-                            "name": str(r.get("板块名称", "")),
-                            "change_pct": float(r["涨跌幅"]),
-                            "turnover": r.get("换手率", "—"),
-                            "up_down": f"{int(r['上涨家数'])}/{int(r['下跌家数'])}"
-                            if pd.notna(r.get("上涨家数")) and pd.notna(r.get("下跌家数"))
-                            else "—",
-                            "leader": str(r.get("领涨股票", "—")),
-                            "leader_pct": float(r["领涨股票-涨跌幅"])
-                            if pd.notna(r.get("领涨股票-涨跌幅"))
-                            else None,
+                            "name": str(r.get("板块", "")),
+                            "change_pct": round(float(r["涨跌幅"]), 2),
+                            "flow_yi": flow_yi,
+                            "metric": fmt_flow_yi(flow_yi),
+                            "up_down": f"{up_c}/{dn_c}",
+                            "leader": str(r.get("领涨股", "—")),
+                            "leader_pct": round(float(r["领涨股-涨跌幅"]), 2) if pd.notna(r.get("领涨股-涨跌幅")) else None,
                         }
                     )
                 return rows
 
-            return _extract(df.nlargest(top_n, "涨跌幅")), _extract(df.nsmallest(bot_n, "涨跌幅"))
+            return _ext_ths(df.nlargest(top_n, "涨跌幅")), _ext_ths(df.nsmallest(bot_n, "涨跌幅")), "同花顺行业"
     except Exception as exc:
-        logger.warning("EastMoney industry board failed (%s), falling back to Sina...", exc)
+        logger.warning("THS industry board failed (%s), trying Sina 新浪行业...", exc)
 
     try:
-        df = ak.stock_sector_spot(indicator="行业")
+        import akshare as ak
+        df = ak.stock_sector_spot(indicator="新浪行业")
         if df is not None and not df.empty:
             df = df.copy()
             df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
-            df = df.dropna(subset=["涨跌幅"])
+            df["公司家数"] = pd.to_numeric(df.get("公司家数"), errors="coerce").fillna(0)
+            df = df[(df["公司家数"] >= 5)].dropna(subset=["涨跌幅"])
+            l_col = "个股-涨跌幅" if "个股-涨跌幅" in df.columns else "个股涨跌幅"
 
-            def _extract_sina(sub: pd.DataFrame) -> List[Dict[str, Any]]:
+            def _ext_sina(sub: pd.DataFrame) -> List[Dict[str, Any]]:
                 rows: List[Dict[str, Any]] = []
                 for _, r in sub.iterrows():
                     amt_yi = round(float(r.get("总成交额", 0)) / 1e8, 1) if pd.notna(r.get("总成交额")) else "—"
                     rows.append(
                         {
                             "name": str(r.get("板块", "")),
-                            "change_pct": float(r["涨跌幅"]),
-                            "turnover": f"{amt_yi}亿",
-                            "up_down": f"{r.get('公司家数', '—')}家",
+                            "change_pct": round(float(r["涨跌幅"]), 2),
+                            "flow_yi": None,
+                            "metric": f"成交{amt_yi}亿",
+                            "up_down": f"{int(r['公司家数'])}家",
                             "leader": str(r.get("股票名称", "—")),
-                            "leader_pct": float(r["个股涨跌幅"]) if pd.notna(r.get("个股涨跌幅")) else None,
+                            "leader_pct": round(float(r[l_col]), 2) if (l_col in r and pd.notna(r.get(l_col))) else None,
                         }
                     )
                 return rows
 
-            return _extract_sina(df.nlargest(top_n, "涨跌幅")), _extract_sina(df.nsmallest(bot_n, "涨跌幅"))
+            return _ext_sina(df.nlargest(top_n, "涨跌幅")), _ext_sina(df.nsmallest(bot_n, "涨跌幅")), "新浪行业"
     except Exception as exc:
-        logger.warning("Sina industry board also failed: %s", exc)
+        logger.warning("Sina 新浪行业 fallback failed: %s", exc)
 
-    return [], []
+    return [], [], "无数据源"
 
 
-def fetch_rich_concept_boards(top_n: int = 10, bot_n: int = 6) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """获取概念题材异动榜（自动过滤非实质统计类标签）"""
-    import akshare as ak
+def fetch_rich_concept_boards(top_n: int = 8, bot_n: int = 5) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """概念题材多源容错：1) 财联社概念 -> 2) 腾讯概念 -> 3) 新浪概念"""
+    try:
+        top_r, bot_r = _fetch_cls_plates("concept", top_n=top_n, bot_n=bot_n, filter_noise=True)
+        if top_r:
+            logger.info("Concept boards loaded from CLS (%d top / %d bot).", len(top_r), len(bot_r))
+            return top_r, bot_r, "财联社概念"
+    except Exception as exc:
+        logger.warning("CLS concept board failed (%s), trying Tencent...", exc)
 
     try:
-        df = ak.stock_board_concept_name_em()
-        if df is not None and not df.empty and "涨跌幅" in df.columns:
-            df = df.copy()
-            df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
-            df = df.dropna(subset=["涨跌幅"])
-            mask = ~df["板块名称"].astype(str).apply(lambda x: any(k in x for k in NOISE_CONCEPT_KEYWORDS))
-            df = df[mask]
-
-            def _extract(sub: pd.DataFrame) -> List[Dict[str, Any]]:
-                rows: List[Dict[str, Any]] = []
-                for _, r in sub.iterrows():
-                    rows.append(
-                        {
-                            "name": str(r.get("板块名称", "")),
-                            "change_pct": float(r["涨跌幅"]),
-                            "turnover": r.get("换手率", "—"),
-                            "up_down": f"{int(r['上涨家数'])}/{int(r['下跌家数'])}"
-                            if pd.notna(r.get("上涨家数")) and pd.notna(r.get("下跌家数"))
-                            else "—",
-                            "leader": str(r.get("领涨股票", "—")),
-                            "leader_pct": float(r["领涨股票-涨跌幅"])
-                            if pd.notna(r.get("领涨股票-涨跌幅"))
-                            else None,
-                        }
-                    )
-                return rows
-
-            return _extract(df.nlargest(top_n, "涨跌幅")), _extract(df.nsmallest(bot_n, "涨跌幅"))
+        top_r, bot_r = _fetch_qq_plates("gn", top_n=top_n, bot_n=bot_n, filter_noise=True)
+        if top_r:
+            logger.info("Concept boards loaded from Tencent (%d top / %d bot).", len(top_r), len(bot_r))
+            return top_r, bot_r, "腾讯概念"
     except Exception as exc:
-        logger.warning("EastMoney concept board failed (%s), trying Sina concept...", exc)
+        logger.warning("Tencent concept board failed (%s), trying Sina 概念...", exc)
 
     try:
+        import akshare as ak
         df = ak.stock_sector_spot(indicator="概念")
         if df is not None and not df.empty:
             df = df.copy()
             df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
-            df = df.dropna(subset=["涨跌幅"])
+            df["公司家数"] = pd.to_numeric(df.get("公司家数"), errors="coerce").fillna(0)
+            mask = ~df["板块"].astype(str).apply(lambda x: any(k in x for k in NOISE_CONCEPT_KEYWORDS))
+            df = df[mask & (df["公司家数"] >= 5)].dropna(subset=["涨跌幅"])
+            l_col = "个股-涨跌幅" if "个股-涨跌幅" in df.columns else "个股涨跌幅"
 
-            def _extract_s(sub: pd.DataFrame) -> List[Dict[str, Any]]:
+            def _ext_s(sub: pd.DataFrame) -> List[Dict[str, Any]]:
                 return [
                     {
                         "name": str(r.get("板块", "")),
-                        "change_pct": float(r["涨跌幅"]),
-                        "turnover": "—",
-                        "up_down": "—",
+                        "change_pct": round(float(r["涨跌幅"]), 2),
+                        "flow_yi": None,
+                        "metric": f"成交{round(float(r.get('总成交额', 0))/1e8, 1)}亿",
+                        "up_down": f"{int(r['公司家数'])}家",
                         "leader": str(r.get("股票名称", "—")),
-                        "leader_pct": float(r["个股涨跌幅"]) if pd.notna(r.get("个股涨跌幅")) else None,
+                        "leader_pct": round(float(r[l_col]), 2) if (l_col in r and pd.notna(r.get(l_col))) else None,
                     }
                     for _, r in sub.iterrows()
                 ]
 
-            return _extract_s(df.nlargest(top_n, "涨跌幅")), _extract_s(df.nsmallest(bot_n, "涨跌幅"))
+            return _ext_s(df.nlargest(top_n, "涨跌幅")), _ext_s(df.nsmallest(bot_n, "涨跌幅")), "新浪概念"
     except Exception as exc:
         logger.warning("Sina concept fallback failed: %s", exc)
 
-    return [], []
+    return [], [], "无数据源"
 
 
-def fetch_top_turnover_stocks(top_n: int = 12) -> List[Dict[str, Any]]:
+def fetch_top_turnover_stocks(top_n: int = 10) -> List[Dict[str, Any]]:
     """获取今日两市成交额 Top N 主力主战场个股（优先新浪直连API兼容海外云端，兜底efinance）"""
     try:
         url = f"https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num={top_n}&sort=amount&asc=0&node=hs_a&symbol=&_s_r_a=init"
@@ -306,12 +485,12 @@ def fetch_top_turnover_stocks(top_n: int = 12) -> List[Dict[str, Any]]:
     return []
 
 
-def fetch_cn_flash_news(today_str: str) -> List[str]:
-    """回溯新浪 7x24 财经电报 + Google News 中文财经 RSS，提取今日 A 股交易与板块异动新闻"""
+def fetch_cn_flash_news(now_bj: dt.datetime) -> List[str]:
+    """回溯新浪 7x24 财经电报 + Google News 中文权威财经 RSS（强制带时间与来源、剔除 >36h 旧闻）"""
     collected: List[str] = []
     seen = set()
+    cutoff = now_bj - dt.timedelta(hours=36)
 
-    # 1. 新浪 7x24 快讯（tag_id=10 为沪深股市频道，再补 tag_id=0 全局重大快讯）
     a_share_keywords = (
         "板块", "概念", "涨停", "跌停", "拉升", "跳水", "走强", "走高", "走低", "活跃",
         "沪指", "深成指", "创业板", "科创", "A股", "两市", "成交额", "午盘", "收盘", "早盘",
@@ -324,22 +503,29 @@ def fetch_cn_flash_news(today_str: str) -> List[str]:
                 r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
                 items = r.json().get("result", {}).get("data", {}).get("feed", {}).get("list", [])
                 for it in items:
-                    ctime = str(it.get("create_time") or "")
+                    ctime = str(it.get("create_time") or "").strip()
                     text = re.sub(r"<[^>]+>", "", str(it.get("rich_text") or "")).strip()
                     if not text:
                         continue
+                    if ctime and len(ctime) >= 16:
+                        try:
+                            item_dt = dt.datetime.strptime(ctime[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ_TZ)
+                            if item_dt < cutoff:
+                                continue
+                        except Exception:
+                            pass
                     if tag_id == 0 and not any(k in text for k in a_share_keywords):
                         continue
-                    short_key = text[:35]
+                    short_key = text[:32]
                     if short_key in seen:
                         continue
                     seen.add(short_key)
-                    hm = ctime[11:16] if len(ctime) >= 16 else ctime
-                    collected.append(f"- [{hm}] {text[:200]}")
+                    hm = ctime[5:16] if len(ctime) >= 16 else ctime
+                    collected.append(f"- [{hm} BJ | 新浪7x24] {text[:190]}")
             except Exception as exc:
                 logger.debug("Sina feed tag=%s page=%s failed: %s", tag_id, page, exc)
 
-    # 2. Google News 中文 A股要闻补充
+    # Google News 中文 A股要闻补充（强制解析真实发布时间与来源媒体，剔除 >36h 旧闻）
     try:
         q = quote_plus("A股 OR 沪指 OR 创业板 OR 板块 涨停 when:1d")
         gr = requests.get(
@@ -348,158 +534,180 @@ def fetch_cn_flash_news(today_str: str) -> List[str]:
             timeout=12,
         )
         root = ET.fromstring(gr.text)
-        for item in root.findall(".//item")[:10]:
-            title = (item.findtext("title") or "").strip()
-            if title and title[:25] not in seen:
-                seen.add(title[:25])
-                collected.append(f"- [媒体要闻] {title}")
+        for item in root.findall(".//item")[:14]:
+            raw_title = (item.findtext("title") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            src_el = item.find("source")
+            source_name = (src_el.text or "").strip() if src_el is not None else ""
+            if source_name and raw_title.endswith(f" - {source_name}"):
+                title = raw_title[: -len(f" - {source_name}")].strip()
+            else:
+                title = raw_title
+            ts_str = ""
+            if pub_date:
+                try:
+                    dt_obj = email.utils.parsedate_to_datetime(pub_date).astimezone(BJ_TZ)
+                    if dt_obj < cutoff:
+                        continue
+                    ts_str = dt_obj.strftime("%m-%d %H:%M BJ")
+                except Exception:
+                    pass
+            if title and title[:24] not in seen:
+                seen.add(title[:24])
+                tag = " | ".join(x for x in (ts_str, source_name or "财经媒体") if x)
+                collected.append(f"- [{tag}] {title}")
     except Exception as exc:
         logger.debug("Google News CN RSS warning: %s", exc)
 
-    return collected[:45]
+    return collected[:35]
 
 
-def build_cn_data_markdown(today_str: str) -> Tuple[str, str]:
+def build_cn_data_markdown(now_bj: dt.datetime) -> Tuple[str, str]:
     dm = DataFetcherManager()
     logger.info("Fetching A-share main indices...")
     indices = fetch_all_cn_indices_tencent()
     if not indices:
         indices = dm.get_main_indices(region="cn") or []
 
-    logger.info("Fetching A-share market breadth & total turnover...")
-    stats = dm.get_market_stats(purpose="market_review:cn") or {}
-    # 若海外节点拉不到涨跌家数，仍可从上证+深证指数精确合成沪深两市总成交额
-    sh_sz_amt_yi = sum(
-        (i.get("amount", 0.0) / 1e8)
-        for i in indices
-        if i.get("code") in ("sh000001", "sz399001")
-    )
-    if not stats and sh_sz_amt_yi > 0:
-        stats = {"total_amount": round(sh_sz_amt_yi, 1), "breadth_partial": True}
-    elif stats and not stats.get("total_amount") and sh_sz_amt_yi > 0:
-        stats["total_amount"] = round(sh_sz_amt_yi, 1)
+    logger.info("Fetching A-share market breadth & total turnover (CLS + fallback)...")
+    stats = fetch_cn_market_breadth(indices, dm)
 
     logger.info("Fetching industry board rankings & leaders...")
-    ind_top, ind_bot = fetch_rich_industry_boards(top_n=10, bot_n=8)
+    ind_top, ind_bot, ind_src = fetch_rich_industry_boards(top_n=8, bot_n=6)
 
     logger.info("Fetching concept theme rankings & leaders...")
-    con_top, con_bot = fetch_rich_concept_boards(top_n=10, bot_n=6)
+    con_top, con_bot, con_src = fetch_rich_concept_boards(top_n=8, bot_n=5)
 
     logger.info("Fetching top turnover stocks...")
-    top_turnover = fetch_top_turnover_stocks(top_n=12)
+    top_turnover = fetch_top_turnover_stocks(top_n=10)
 
     logger.info("Fetching 7x24 A-share sector & policy news...")
-    news_list = fetch_cn_flash_news(today_str)
+    news_list = fetch_cn_flash_news(now_bj)
 
     lines: List[str] = []
 
-    # 一、核心指数表现
-    lines.append("## 一、 核心宽基指数收盘表现")
-    lines.append("| 指数名称 | 最新点位 | 当日涨跌 | 开盘 | 最高 | 最低 | 振幅 | 成交额(亿元) |")
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    # 一、核心指数表现（6列手机友好紧凑表）
+    lines.append("## 一、 核心宽基指数表现")
+    lines.append("| 指数 | 最新点位 | 涨跌幅 | 振幅 | 区间(低~高) | 成交额(亿) |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for idx in indices:
         amt_yi = f"{idx['amount']/1e8:,.1f}" if idx.get("amount") else "—"
         amp = f"{idx.get('amplitude', 0):.2f}%" if idx.get("amplitude") is not None else "—"
+        rng = f"{idx.get('low')}~{idx.get('high')}" if idx.get("low") else "—"
         lines.append(
             f"| **{idx.get('name')}** | **{idx.get('current')}** | {fmt_cn_pct(idx.get('change_pct'))} | "
-            f"{idx.get('open')} | {idx.get('high')} | {idx.get('low')} | {amp} | {amt_yi} |"
+            f"{amp} | {rng} | {amt_yi} |"
         )
     lines.append("")
 
     # 二、全市场量能与宽度
-    lines.append("## 二、 全市场成交与情绪宽度统计")
-    if stats:
+    lines.append("## 二、 全市场成交与情绪宽度")
+    if stats and not stats.get("breadth_partial"):
         tot_amt = stats.get("total_amount", 0.0)
-        if stats.get("breadth_partial"):
-            lines.append(f"- **沪深两市合计成交额**：**{tot_amt:,.1f} 亿元**")
-        else:
-            up_c = stats.get("up_count", 0)
-            dn_c = stats.get("down_count", 0)
-            fl_c = stats.get("flat_count", 0)
-            lu_c = stats.get("limit_up_count", 0)
-            ld_c = stats.get("limit_down_count", 0)
-            lines.append("| 两市总成交额 | 上涨家数 | 下跌家数 | 平盘家数 | 涨停家数 | 跌停家数 |")
-            lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
-            lines.append(f"| **{tot_amt:,.1f} 亿元** | 🔴 **{up_c}** | 🟢 **{dn_c}** | {fl_c} | 🔥 **{lu_c}** | ❄️ **{ld_c}** |")
+        up_c = stats.get("up_count", 0)
+        dn_c = stats.get("down_count", 0)
+        fl_c = stats.get("flat_count", 0)
+        lu_c = stats.get("limit_up_count", 0)
+        ld_c = stats.get("limit_down_count", 0)
+        avg_r = stats.get("avg_change_pct")
+        avg_str = fmt_cn_pct(avg_r) if avg_r is not None else "—"
+        lines.append("| 沪深成交额 | 上涨家数 | 下跌家数 | 平盘 | 涨停 / 跌停 | 均涨跌 |")
+        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append(
+            f"| **{tot_amt:,.1f}亿** | 🔴 **{up_c}** | 🟢 **{dn_c}** | {fl_c} | 🔥 **{lu_c}** / ❄️ **{ld_c}** | {avg_str} |"
+        )
+    elif stats:
+        lines.append(f"- **沪深两市合计成交额**：**{stats.get('total_amount', 0.0):,.1f} 亿元**（⚠️ 涨跌家数接口暂未返回，AI严禁编造涨跌家数）")
     else:
-        lines.append("> 暂未获取到全市场涨跌家数统计")
+        lines.append("> ⚠️ 暂未获取到全市场成交与涨跌家数统计（AI严禁编造数值）")
     lines.append("")
 
-    # 三、行业板块异动榜
-    lines.append("## 三、 行业板块异动榜（领涨 Top 10 & 领跌 Top 8）")
+    # 三、行业板块异动榜（紧凑 6 列）
+    lines.append(f"## 三、 行业板块异动榜（源：{ind_src}）")
     if ind_top:
-        lines.append("### 🔥 领涨行业板块")
-        lines.append("| 排名 | 行业板块 | 板块涨跌 | 换手/量能 | 涨/跌家数 | 领涨龙头 | 龙头涨跌 |")
-        lines.append("| :---: | :--- | :---: | :---: | :---: | :--- | :---: |")
+        lines.append("### 🔥 领涨行业 Top 8")
+        lines.append("| # | 行业板块 | 涨跌幅 | 主力净流入 | 涨/跌(涨停) | 领涨龙头 |")
+        lines.append("| :---: | :--- | :---: | :---: | :---: | :--- |")
         for idx_i, s in enumerate(ind_top, 1):
+            lp = f" ({fmt_cn_pct(s['leader_pct'])})" if s.get("leader_pct") is not None else ""
             lines.append(
-                f"| {idx_i} | **{s['name']}** | {fmt_cn_pct(s['change_pct'])} | {s['turnover']} | {s['up_down']} | `{s['leader']}` | {fmt_cn_pct(s['leader_pct'])} |"
+                f"| {idx_i} | **{s['name']}** | {fmt_cn_pct(s['change_pct'])} | {s['metric']} | {s['up_down']} | `{s['leader']}`{lp} |"
             )
         lines.append("")
     if ind_bot:
-        lines.append("### ❄️ 领跌行业板块")
-        lines.append("| 排名 | 行业板块 | 板块涨跌 | 换手/量能 | 涨/跌家数 | 板块代表股 | 个股变动 |")
-        lines.append("| :---: | :--- | :---: | :---: | :---: | :--- | :---: |")
-        for idx_i, s in enumerate(ind_bot, 1):
-            lines.append(
-                f"| {idx_i} | **{s['name']}** | {fmt_cn_pct(s['change_pct'])} | {s['turnover']} | {s['up_down']} | `{s['leader']}` | {fmt_cn_pct(s['leader_pct'])} |"
-            )
-        lines.append("")
+        bot_summary = " ｜ ".join(
+            f"**{s['name']}** {fmt_cn_pct(s['change_pct'])}（净流{s['metric']}）" for s in ind_bot
+        )
+        lines.append(f"> ❄️ **领跌行业 Top {len(ind_bot)}**：{bot_summary}\n")
 
-    # 四、概念题材异动榜
-    lines.append("## 四、 热门概念题材异动榜（剔除统计类杂波标签）")
+    # 四、热门概念题材异动榜（紧凑 6 列）
+    lines.append(f"## 四、 热门概念题材异动榜（源：{con_src}）")
     if con_top:
-        lines.append("| 排名 | 热点概念题材 | 题材涨跌 | 换手率 | 涨/跌家数 | 领涨人气龙头 | 龙头涨跌 |")
-        lines.append("| :---: | :--- | :---: | :---: | :---: | :--- | :---: |")
+        lines.append("| # | 热门概念 | 涨跌幅 | 主力净流入 | 涨/跌(涨停) | 人气龙头 |")
+        lines.append("| :---: | :--- | :---: | :---: | :---: | :--- |")
         for idx_i, c in enumerate(con_top, 1):
+            lp = f" ({fmt_cn_pct(c['leader_pct'])})" if c.get("leader_pct") is not None else ""
             lines.append(
-                f"| {idx_i} | **{c['name']}** | {fmt_cn_pct(c['change_pct'])} | {c['turnover']} | {c['up_down']} | `{c['leader']}` | {fmt_cn_pct(c['leader_pct'])} |"
+                f"| {idx_i} | **{c['name']}** | {fmt_cn_pct(c['change_pct'])} | {c['metric']} | {c['up_down']} | `{c['leader']}`{lp} |"
             )
         lines.append("")
     if con_bot:
         bot_str = "、".join(f"**{c['name']}**({c['change_pct']:+.2f}%)" for c in con_bot)
-        lines.append(f"> 📉 **今日退潮/领跌题材**：{bot_str}\n")
+        lines.append(f"> 📉 **退潮/领跌题材**：{bot_str}\n")
 
-    # 五、两市成交额前十二主力主战场
+    # 五、两市成交额 Top 10 大资金主战场（紧凑 6 列）
     if top_turnover:
-        lines.append("## 五、 两市成交额 Top 12 大资金主战场")
-        lines.append("| 排名 | 代码 | 名称 | 收盘/最新价 | 当日涨跌 | 成交额(亿元) | 换手率(%) |")
-        lines.append("| :---: | :---: | :--- | :---: | :---: | :---: | :---: |")
+        lines.append("## 五、 两市成交额 Top 10 主力主战场")
+        lines.append("| # | 代码 | 名称 | 最新价 | 涨跌幅 | 成交额(亿) / 换手 |")
+        lines.append("| :---: | :---: | :--- | :---: | :---: | :---: |")
         for idx_i, st in enumerate(top_turnover, 1):
             lines.append(
-                f"| {idx_i} | `{st['code']}` | **{st['name']}** | {st['price']} | {fmt_cn_pct(st['change_pct'])} | **{st['amount_yi']:.2f}** | {st['turnover']} |"
+                f"| {idx_i} | `{st['code']}` | **{st['name']}** | {st['price']} | {fmt_cn_pct(st['change_pct'])} | **{st['amount_yi']:.1f}亿** ({st['turnover']}%) |"
             )
         lines.append("")
 
     data_tables_md = "\n".join(lines)
-    llm_context = f"{data_tables_md}\n\n## 今日盘中板块异动电报与财经要闻池\n" + "\n".join(news_list)
+    llm_context = f"{data_tables_md}\n\n## 今日盘中板块异动电报与财经要闻池（均带时间与来源）\n" + "\n".join(news_list)
     return data_tables_md, llm_context
 
 
-def call_cn_llm_analysis(date_str: str, llm_context: str) -> str:
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in ("503", "429", "unavailable", "overloaded", "timeout", "timed out", "rate", "resource_exhausted", "connection"))
+
+
+def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str:
     cfg = get_config()
     primary_model = cfg.litellm_model or "gemini/gemini-4-hydrogen"
     fallbacks = list(cfg.litellm_fallback_models or ["gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
-    prompt = f"""你是一位资深 A 股策略首席分析师与游资复盘专家。请基于以下 {date_str} A 股收盘后采集的【核心指数、两市成交额与涨跌停宽度、行业与概念板块异动榜、大资金成交前12核心股、以及全天7x24异动电报与新闻】，撰写一份结构紧凑、数据扎实、直击本质的《A股收盘日报》深度复盘。
+    prompt = f"""你是一位资深 A 股策略首席分析师与游资复盘专家。请基于下方 {date_str}（{phase_tag}）采集的真实数据与快讯，撰写一份**高密度、手机30秒可读完重点、总字数严格控制在 1,400 ~ 2,000 中文字**的《A股日报》精炼复盘。
 
-请严格按以下 Markdown 章节输出（全部基于下方真实数据，严禁编造未出现的数值或空泛套话）：
+**铁律（必须严格遵守）**：
+1. **严禁编造数据**：所有成交额、涨跌家数、涨停/跌停家数、板块净流入与涨幅必须 100% 源自下方表格；若某项缺失，直说“未返回”，绝不捏造！
+2. **禁止废话与复读**：同一结论或点位不要在多个章节反复粘贴。
+3. **新闻必须带出处时间**：引用重大消息时保留 `[时间 | 来源]`。
 
-### 🎯 一、 当日盘面核心定调与赚钱效应诊断
-- **指数与量能共振度**：点评上证、深成指、创业板、科创50、沪深300的强弱分化（权重护盘还是双创领涨/杀跌？），结合两市总成交额与涨跌家数比、涨跌停比，给出今日**市场情绪温度（0~100分）**与所处情绪阶段（如主升扩散 / 高位分歧 / 缩量轮动 / 退潮防守）。
+请严格按以下 Markdown 结构输出：
 
-### 🔥 二、 板块异动全景复盘（主线热点 vs 退潮雷区）
-- **今日最强领涨主线拆解**：结合【行业异动榜】、【概念异动榜】与【盘中异动电报】，逐一拆解今日排名前列的 3~4 个核心热点方向（说明每个方向的**触发催化原因、盘中拉升节奏、板块涨跌比健康度，并点名核心领涨龙头股**）。
-- **大资金抱团主战场动向**：结合【两市成交额 Top 12】，判断百亿级机构/游资大资金今日在进攻哪些大票、从哪些高位股撤离。
-- **领跌与退潮板块警示**：点名今日跌幅居前的行业/题材及其杀跌原因，提示短线需规避的亏钱效应源头。
+### ⚡ 30秒一屏决策卡
+- **盘面定调**：（1句话：权重 vs 双创强弱 + 量能 + 涨跌家数比 + 情绪评分 `0~100分` 及阶段）
+- **最强主线**：（点名今日资金净流入与涨停最集中的 2 个主线板块 + 核心龙头）
+- **避雷方向**：（点名领跌/资金流出最明显的 1~2 个方向）
+- **明日/后续应对**：（1句话给出仓位与操作节奏建议）
 
-### 📰 三、 当日重磅财经政策与行业催化新闻精粹
-- 从快讯池中提炼今日对 A 股盘面影响最直接的 **6~8 条关键消息/政策/产业新闻**，每条注明**【利好/利空映射板块】**及该消息在今日盘面是否已被充分计价兑现。
+### 🔥 一、 板块异动拆解与主力资金主战场
+- **领涨主线深挖（2~3 条）**：结合行业榜、概念榜（主力净流入+涨停家数）与盘中电报，拆解今日最强方向的触发催化、板块健康度与领涨龙头。
+- **大资金抱团主战场**：结合【成交额 Top 10】，用 2 句话点出百亿级大资金今天在进攻还是撤离哪些核心大票。
+- **退潮与雷区**：简要点名领跌板块及杀跌逻辑。
 
-### 🧭 四、 明日看盘关键点位与操作应对策略
-- 给出上证指数与创业板指明日关键支撑/压力观察位、量能观察阈值，以及针对当前节奏的仓位建议与关注方向（聚焦有逻辑支撑的主线回踩还是防守控仓）。
+### 📰 二、 核心政策与产业催化电报（精选 5~6 条）
+- 从快讯池筛选影响盘面最直接的 5~6 条消息，格式：`- **[MM-DD HH:MM | 来源]** 精炼摘要 → **【利好/利空：对应板块】**（是否已在盘面兑现）`。
+
+### 🧭 三、 关键点位与交易预案
+- 给出上证指数、创业板指下一交易日关键支撑/压力位及成交额观察阈值（不超过 4 行要点）。
 
 ---
 以下为实时采集的当日 A 股全景数据与快讯池：
@@ -508,20 +716,27 @@ def call_cn_llm_analysis(date_str: str, llm_context: str) -> str:
 
     litellm.drop_params = True
     last_err: Optional[Exception] = None
-    for model_name in models_to_try:
-        try:
-            logger.info("Calling LLM model: %s ...", model_name)
-            resp = litellm.completion(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                api_key=api_key,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            if content:
-                return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 注：A股采用红涨(🔴)绿跌(🟢)标注，以上复盘仅供投研参考，不构成投资建议。*"
-        except Exception as exc:
-            logger.warning("Model %s failed: %s", model_name, exc)
-            last_err = exc
+    for idx_m, model_name in enumerate(models_to_try):
+        max_attempts = 2 if idx_m < len(models_to_try) - 1 else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                logger.info("Calling LLM model: %s (attempt %d/%d)...", model_name, attempt, max_attempts)
+                resp = litellm.completion(
+                    model=model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    api_key=api_key,
+                    timeout=90,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 注：A股红涨(🔴)绿跌(🟢)，仅供投研参考，不构成投资建议。*"
+            except Exception as exc:
+                logger.warning("Model %s attempt %d failed: %s", model_name, attempt, exc)
+                last_err = exc
+                if attempt < max_attempts and _is_retryable_llm_error(exc):
+                    time.sleep(5)
+                    continue
+                break
     raise RuntimeError(f"All configured LLM models failed. Last error: {last_err}")
 
 
@@ -573,7 +788,6 @@ def main() -> int:
     args = parser.parse_args()
 
     now_bj = dt.datetime.now(BJ_TZ)
-    # 若因云端定时队列延迟跨过北京午夜（00:00~08:59 CST，次日开盘前），自动归属刚收盘的前一A股交易日
     if now_bj.hour < 9:
         session_date = (now_bj - dt.timedelta(hours=10)).date()
     else:
@@ -581,7 +795,6 @@ def main() -> int:
     bj_date_str = session_date.strftime("%Y-%m-%d")
 
     if not args.force_run:
-        # 严禁因前一日延迟 20 小时的云端 schedule 在次日 09:00~14:59 盘中误触发并发送“盘中预览版”！
         if 9 <= now_bj.hour < 15:
             logger.warning(
                 "Skipping delayed schedule run during intraday hours (%s is before 15:00 A-share close).",
@@ -592,23 +805,30 @@ def main() -> int:
             logger.info("Skipping run: %s is not an A-share (XSHG) trading day.", bj_date_str)
             return 0
 
-    subject = f"🇨🇳 A股收盘日报 | 当日交易量能 · 板块异动龙头 · 核心资讯 - {bj_date_str}"
+    is_intraday_preview = 9 <= now_bj.hour < 15
+    phase_tag = (
+        f"午盘/盘中升级预览版（正式收盘版 15:15 自动推送）"
+        if is_intraday_preview
+        else "收盘日报"
+    )
+    if is_intraday_preview:
+        subject = f"🇨🇳 A股盘中预览日报 | 实时宽度 · 板块异动龙头 · 核心资讯 - {bj_date_str}"
+    else:
+        subject = f"🇨🇳 A股收盘日报 | 当日交易量能 · 板块异动龙头 · 核心资讯 - {bj_date_str}"
     min_sent_utc = dt.datetime.combine(session_date, dt.time(15, 0), tzinfo=BJ_TZ).astimezone(dt.timezone.utc)
 
     if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
         return 0
 
-    phase_tag = "收盘日报" if (now_bj.hour >= 15 or now_bj.hour < 9) else "盘中实测预览版（正式版每日15:15收盘后自动推送）"
     logger.info("Starting A股%s (%s)...", phase_tag, bj_date_str)
 
-    data_tables_md, llm_context = build_cn_data_markdown(bj_date_str)
-    ai_analysis_md = call_cn_llm_analysis(bj_date_str, llm_context)
+    data_tables_md, llm_context = build_cn_data_markdown(now_bj)
+    ai_analysis_md = call_cn_llm_analysis(bj_date_str, phase_tag, llm_context)
 
     header_md = (
-        f"# 🇨🇳 A股收盘日报（{bj_date_str}）\n\n"
-        f"> **报告状态**：**{phase_tag}**  \n"
-        f"> **生成时间**：北京时间 `{now_bj.strftime('%Y-%m-%d %H:%M:%S')}`  \n"
-        f"> **覆盖范围**：核心宽基指数 ｜ 两市量能与涨跌停宽度 ｜ 行业与概念板块异动及龙头 ｜ 成交额Top12主战场 ｜ 全天异动快讯与政策要闻\n\n"
+        f"# 🇨🇳 A股{'收盘日报' if not is_intraday_preview else '盘中预览日报'}（{bj_date_str}）\n\n"
+        f"> **报告状态**：**{phase_tag}** ｜ **生成时间**：北京时间 `{now_bj.strftime('%Y-%m-%d %H:%M')}`  \n"
+        f"> **覆盖范围**：核心宽基指数 ｜ 两市量能与涨跌停宽度 ｜ 行业与概念主力资金异动 ｜ 成交额Top10主战场 ｜ 7x24要闻\n\n"
         f"---\n\n"
     )
     full_report_md = f"{header_md}{ai_analysis_md}\n\n---\n\n{data_tables_md}\n"
@@ -617,7 +837,7 @@ def main() -> int:
     reports_dir.mkdir(parents=True, exist_ok=True)
     report_file = reports_dir / f"cn_close_{session_date.strftime('%Y%m%d')}.md"
     report_file.write_text(full_report_md, encoding="utf-8")
-    logger.info("Saved A-share report to %s", report_file)
+    logger.info("Saved A-share report to %s (%d chars)", report_file, len(full_report_md))
 
     cfg = get_config()
     sender = EmailSender(cfg)
