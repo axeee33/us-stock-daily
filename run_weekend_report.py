@@ -446,7 +446,7 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
                     model=model_name,
                     messages=[{"role": "user", "content": prompt}],
                     api_key=api_key,
-                    timeout=90,
+                    timeout=65,
                 )
                 content = (resp.choices[0].message.content or "").strip()
                 if content:
@@ -545,9 +545,15 @@ def main() -> int:
     if sender._is_email_configured():
         if not args.allow_duplicate and is_email_already_delivered(subject, min_sent_utc):
             return 0
-        ok = sender.send_to_email(content=full_report_md, subject=subject)
+        ok = False
+        for smtp_try in range(1, 4):
+            ok = sender.send_to_email(content=full_report_md, subject=subject)
+            if ok:
+                break
+            logger.warning("SMTP send attempt %d/3 failed; retrying in 4s...", smtp_try)
+            time.sleep(4)
         if not ok:
-            logger.error("Failed to send weekend briefing email!")
+            logger.error("Failed to send weekend briefing email after 3 attempts!")
             return 1
         logger.info("Successfully sent email with subject: %s", subject)
     else:
