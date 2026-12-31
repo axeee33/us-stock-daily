@@ -29,6 +29,16 @@
       "put_wall": 630.0,
       "max_pain": 667.0,
       "primary_exp": "2026-12-31"
+    },
+    "2026-12-31": {
+      "total_oi": 266621,
+      "call_oi": 132571,
+      "put_oi": 134050,
+      "pcr": 1.01,
+      "call_wall": 690.0,
+      "put_wall": 660.0,
+      "max_pain": 670.0,
+      "primary_exp": "2027-01-04"
     }
   },
   "SOXX": {
@@ -57,6 +67,16 @@
       "call_oi": 624803,
       "put_oi": 443090,
       "pcr": 0.71,
+      "call_wall": 160.0,
+      "put_wall": 130.0,
+      "max_pain": 150.0,
+      "primary_exp": "2027-01-15"
+    },
+    "2026-12-31": {
+      "total_oi": 1022519,
+      "call_oi": 602083,
+      "put_oi": 420436,
+      "pcr": 0.7,
       "call_wall": 160.0,
       "put_wall": 130.0,
       "max_pain": 150.0,
@@ -93,6 +113,16 @@
       "put_wall": 30.0,
       "max_pain": 42.0,
       "primary_exp": "2027-01-15"
+    },
+    "2026-12-31": {
+      "total_oi": 840903,
+      "call_oi": 377281,
+      "put_oi": 463622,
+      "pcr": 1.23,
+      "call_wall": 37.0,
+      "put_wall": 30.0,
+      "max_pain": 40.0,
+      "primary_exp": "2027-01-15"
     }
   },
   "GDX": {
@@ -125,6 +155,16 @@
       "put_wall": 72.0,
       "max_pain": 77.0,
       "primary_exp": "2026-12-31"
+    },
+    "2026-12-31": {
+      "total_oi": 830452,
+      "call_oi": 455194,
+      "put_oi": 375258,
+      "pcr": 0.82,
+      "call_wall": 80.0,
+      "put_wall": 74.0,
+      "max_pain": 80.0,
+      "primary_exp": "2027-01-15"
     }
   },
   "NVDA": {
@@ -157,6 +197,16 @@
       "put_wall": 125.0,
       "max_pain": 135.0,
       "primary_exp": "2026-12-31"
+    },
+    "2026-12-31": {
+      "total_oi": 4721518,
+      "call_oi": 2967070,
+      "put_oi": 1754448,
+      "pcr": 0.59,
+      "call_wall": 150.0,
+      "put_wall": 130.0,
+      "max_pain": 150.0,
+      "primary_exp": "2027-01-15"
     }
   }
 }
