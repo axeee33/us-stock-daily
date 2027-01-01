@@ -1242,6 +1242,7 @@ def build_options_oi_markdown(
 
             agg_calls: List[pd.DataFrame] = []
             agg_puts: List[pd.DataFrame] = []
+            exp_oi_map: Dict[str, int] = {}
             primary_exp = upcoming[0]
             primary_exp_oi = -1
             primary_calls = pd.DataFrame()
@@ -1265,6 +1266,7 @@ def build_options_oi_markdown(
                         pdf = pdf.dropna(subset=["strike"])
                         agg_puts.append(pdf[["strike", "openInterest", "volume"]])
                     exp_oi = int(cdf["openInterest"].sum() if not cdf.empty else 0) + int(pdf["openInterest"].sum() if not pdf.empty else 0)
+                    exp_oi_map[e_str] = exp_oi
                     if exp_oi > primary_exp_oi:
                         primary_exp_oi = exp_oi
                         primary_exp = e_str
@@ -1309,17 +1311,28 @@ def build_options_oi_markdown(
                         f"`{sym}` {opt_type}@{top_h['strike']:g}（日量 {int(top_h['volume']):,} vs 存量OI {int(top_h['openInterest']):,}）"
                     )
 
-            # 对比历史前一日快照计算 ΔOI 与四象限
+            # 对比历史前一日快照计算 ΔOI（优先仅对比同到期日重叠合约，彻底消除到期换月造成的假暴涨/暴跌失真！）
             sym_hist = history.setdefault(sym, {})
             prev_dates = sorted(d for d in sym_hist.keys() if d < sess_iso)
             oi_chg_pct: Optional[float] = None
             if prev_dates:
-                prev_oi = int((sym_hist.get(prev_dates[-1]) or {}).get("total_oi") or 0)
-                if prev_oi > 0:
-                    oi_chg_pct = round(((total_oi - prev_oi) / prev_oi) * 100.0, 1)
+                prev_rec = sym_hist.get(prev_dates[-1]) or {}
+                prev_by_exp = prev_rec.get("by_exp") or {}
+                common_exps = sorted(set(exp_oi_map.keys()) & set(prev_by_exp.keys()))
+                if common_exps:
+                    cur_c = sum(int(exp_oi_map[e]) for e in common_exps)
+                    prv_c = sum(int(prev_by_exp[e]) for e in common_exps)
+                    if prv_c > 0:
+                        oi_chg_pct = round(((cur_c - prv_c) / prv_c) * 100.0, 1)
+                else:
+                    prev_oi = int(prev_rec.get("total_oi") or 0)
+                    if prev_oi > 0:
+                        raw_chg = round(((total_oi - prev_oi) / prev_oi) * 100.0, 1)
+                        if abs(raw_chg) <= 60.0:
+                            oi_chg_pct = raw_chg
 
             quadrant = _classify_price_oi_quadrant(snap.get("reg_chg_pct"), oi_chg_pct)
-            delta_str = f" ({oi_chg_pct:+.1f}%)" if oi_chg_pct is not None else ""
+            delta_str = f" ({oi_chg_pct:+.1f}%)" if oi_chg_pct is not None else " (换月)"
             wall_str = f"{put_wall:g} / {call_wall:g}" if (put_wall and call_wall) else (f"{put_wall or '—'} / {call_wall or '—'}")
             mp_str = f"{max_pain:g} ({primary_exp[5:]})" if max_pain else "—"
 
@@ -1327,7 +1340,7 @@ def build_options_oi_markdown(
                 f"| **`{sym}`** | {wall_str} | {mp_str} | **{pcr_oi:.2f}** | {_fmt_oi_short(total_oi)}{delta_str} | {quadrant} |"
             )
 
-            # 写入当日快照并保留最近 15 个交易日
+            # 写入当日快照并保留最近 15 个交易日（含分到期日明细供次日同口径对比）
             sym_hist[sess_iso] = {
                 "total_oi": total_oi,
                 "call_oi": total_call_oi,
@@ -1337,6 +1350,7 @@ def build_options_oi_markdown(
                 "put_wall": put_wall,
                 "max_pain": max_pain,
                 "primary_exp": primary_exp,
+                "by_exp": exp_oi_map,
             }
             for old_d in sorted(sym_hist.keys())[:-15]:
                 sym_hist.pop(old_d, None)
@@ -1890,7 +1904,7 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
         strong_models.insert(min(2, len(strong_models)), deepseek_model)
 
     def _call_one(model_name: str, req_timeout: int) -> str:
-        eff_timeout = max(req_timeout, 180) if "carbon" in model_name else (max(req_timeout, 120) if "neon" in model_name else req_timeout)
+        eff_timeout = max(req_timeout, 240) if "carbon" in model_name else (max(req_timeout, 150) if "neon" in model_name else req_timeout)
         kw: Dict[str, Any] = {
             "model": model_name,
             "messages": [{"role": "user", "content": prompt}],
