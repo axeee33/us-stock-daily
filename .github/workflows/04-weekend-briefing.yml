@@ -115,15 +115,15 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           VERTEX_CREDENTIALS_JSON: ${{ secrets.VERTEX_CREDENTIALS_JSON }}
           VERTEXAI_LOCATION: ${{ secrets.VERTEXAI_LOCATION || 'global' }}
-          LLM_REASONING_EFFORT: ${{ secrets.LLM_REASONING_EFFORT }}
+          LLM_REASONING_EFFORT: ''
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL || 'deepseek/deepseek-flash' }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-4-helium' }}
           GEMINI_MODEL_FALLBACK: ${{ secrets.GEMINI_MODEL_FALLBACK || 'gemini-4-hydrogen' }}
           LITELLM_CONFIG: ./litellm_config.yaml
           LITELLM_CONFIG_YAML: ${{ secrets.LITELLM_CONFIG_YAML }}
-          LITELLM_MODEL: ${{ secrets.LITELLM_MODEL || 'vertex_ai/gemini-4-carbon' }}
-          LITELLM_FALLBACK_MODELS: ${{ secrets.LITELLM_FALLBACK_MODELS || 'vertex_ai/gemini-4-neon,vertex_ai/gemini-helium,vertex_ai/gemini-4-hydrogen,vertex_ai/gemini-3.1-pro-preview,vertex_ai/gemini-3.5-flash-lite,gemini/gemini-4-helium' }}
+          LITELLM_MODEL: vertex_ai/gemini-helium
+          LITELLM_FALLBACK_MODELS: vertex_ai/gemini-4-hydrogen,vertex_ai/gemini-4-neon,vertex_ai/gemini-3.5-flash-lite,gemini/gemini-4-helium
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
