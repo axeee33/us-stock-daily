@@ -764,6 +764,9 @@ def _call_model_pool_with_backoff(
             kw["vertex_project"] = v_proj
             kw["vertex_location"] = v_loc
             kw["vertex_credentials"] = v_creds
+            effort = (os.getenv("LLM_REASONING_EFFORT") or "").strip().lower()
+            if effort in ("low", "medium", "high") and any(k in model_name for k in ("carbon", "neon", "helium", "hydrogen")):
+                kw["reasoning_effort"] = effort
         elif model_name.startswith("deepseek/"):
             kw["api_key"] = deepseek_key
         else:
@@ -812,8 +815,8 @@ def _call_model_pool_with_backoff(
 
 def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str:
     cfg = get_config()
-    primary_model = cfg.litellm_model or "vertex_ai/gemini-helium"
-    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
+    primary_model = cfg.litellm_model or "vertex_ai/gemini-4-carbon"
+    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-helium", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
