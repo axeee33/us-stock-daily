@@ -34,6 +34,15 @@ from urllib3.util.ssl_ import create_urllib3_context
 from data_provider.base import DataFetcherManager
 from src.config import get_config, setup_env
 from src.notification_sender.email_sender import EmailSender
+from report_ux import (
+    NewsHistoryTracker,
+    READABLE_STYLE_RULES,
+    install_readable_email_css,
+    polish_ai_markdown,
+)
+
+install_readable_email_css()
+_LAST_CN_RAW_NEWS: List[str] = []
 
 setup_env()
 if os.getenv("GITHUB_ACTIONS") != "true" and os.getenv("USE_PROXY", "false").lower() == "true":
@@ -577,7 +586,7 @@ def fetch_cn_flash_news(now_bj: dt.datetime) -> List[str]:
     except Exception as exc:
         logger.debug("Google News CN RSS warning: %s", exc)
 
-    return collected[:35]
+    return collected[:45]
 
 
 def build_cn_data_markdown(now_bj: dt.datetime) -> Tuple[str, str]:
@@ -685,7 +694,18 @@ def build_cn_data_markdown(now_bj: dt.datetime) -> Tuple[str, str]:
         lines.append("")
 
     data_tables_md = "\n".join(lines)
-    llm_context = f"{data_tables_md}\n\n## 今日盘中板块异动电报与财经要闻池（均带时间与来源）\n" + "\n".join(news_list)
+    global _LAST_CN_RAW_NEWS
+    _LAST_CN_RAW_NEWS = list(news_list)
+    eff_date = (now_bj - dt.timedelta(hours=10)).date() if now_bj.hour < 9 else now_bj.date()
+    news_tracker = NewsHistoryTracker()
+    annotated_news = news_tracker.annotate_news_lines(news_list, eff_date, markets=("cn",))
+    recent_mem_md = news_tracker.build_recent_memory_markdown(eff_date, markets=("cn",), max_days=7, max_items=22)
+    mem_block = f"\n\n{recent_mem_md}" if recent_mem_md else ""
+    llm_context = (
+        f"{data_tables_md}{mem_block}\n\n"
+        "## 今日盘中板块异动电报与财经要闻池（均带时间与来源；若标有 [🔁 往日已报·首见MM-DD] 代表前几日日报已出现过）\n"
+        + "\n".join(annotated_news)
+    )
     return data_tables_md, llm_context
 
 
@@ -839,31 +859,39 @@ def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
-    prompt = f"""你是一位资深 A 股策略首席分析师与游资复盘专家。请基于下方 {date_str}（{phase_tag}）采集的真实数据与快讯，撰写一份**高密度、手机30秒可读完重点、总字数严格控制在 1,400 ~ 2,000 中文字**的《A股日报》精炼复盘。
+    prompt = f"""你是一位资深 A 股策略首席分析师与游资复盘专家。请基于下方 {date_str}（{phase_tag}）采集的真实数据与快讯，撰写一份**层次分明、易读高密度、总字数控制在 1,500 ~ 2,400 中文字**的《A股日报》精炼复盘。
 
 **铁律（必须严格遵守）**：
 1. **严禁编造数据**：所有成交额、涨跌家数、涨停/跌停家数、板块净流入与涨幅必须 100% 源自下方表格；若某项缺失，直说“未返回”，绝不捏造！
 2. **禁止废话与复读**：同一结论或点位不要在多个章节反复粘贴。
 3. **新闻必须带出处时间**：引用重大消息时保留 `[时间 | 来源]`。
+{READABLE_STYLE_RULES}
+5. **新旧催化动态收录与首见打标**：
+   - 核心政策与产业电报**不卡死 5~6 条**，凡有实质盘面催化的尽数收录（**动态 6~12 条**，若 `≥8` 条可按 **【宏观与政策风向】** 与 **【产业与题材催化】** 分组）；
+   - 当日首次出现的新消息标 **`🆕 [新催化 | MM-DD HH:MM | 来源]`**；
+   - 若快讯标有 `[🔁 往日已报·首见MM-DD]` 或命中【近7日重点事件记忆库】中的往日消息：无新变化的纯炒冷饭直接剔除；若属跨日持续发酵或今日盘面出现“分歧兑现/利空脱敏”，标 **`🔁 [延续·首见MM-DD | MM-DD HH:MM | 来源]`** 并点明 **`→ 今日增量/盘面反应：...`**（严禁编造库外首见日）。
 
 请严格按以下 Markdown 结构输出：
 
 ### ⚡ 30秒一屏决策卡
-- **盘面定调**：（1句话：权重 vs 双创强弱 + 量能 + 涨跌家数比 + 情绪评分 `0~100分` 及阶段）
+- **盘面定调**：（1句话：权重 vs 双创强弱 + 量能 + 涨跌家数比 + 情绪评分 0~100分 及阶段）
 - **最强主线**：（点名今日资金净流入与涨停最集中的 2 个主线板块 + 核心龙头）
 - **避雷方向**：（点名领跌/资金流出最明显的 1~2 个方向）
 - **明日/后续应对**：（1句话给出仓位与操作节奏建议）
 
 ### 🔥 一、 板块异动拆解与主力资金主战场
-- **领涨主线深挖（2~3 条）**：结合行业榜、概念榜（主力净流入+涨停家数）与盘中电报，拆解今日最强方向的触发催化、板块健康度与领涨龙头。
-- **大资金抱团主战场**：结合【成交额 Top 10】，用 2 句话点出百亿级大资金今天在进攻还是撤离哪些核心大票。
+- **领涨主线深挖（拆为 2~3 条独立二级子项，每条聚焦 1 个方向，拒绝分号长段）**
+  - **主线一（板块名）**：触发催化 + 主力净流入/涨停梯队健康度 + 领涨龙头；
+  - **主线二（板块名）**：触发催化 + 资金承接力度 + 领涨龙头。
+- **大资金抱团主战场**：结合【成交额 Top 10】，用 1~2 条短句点出百亿级大资金今天在进攻还是撤离哪些核心大票。
 - **退潮与雷区**：简要点名领跌板块及杀跌逻辑。
 
-### 📰 二、 核心政策与产业催化电报（精选 5~6 条）
-- 从快讯池筛选影响盘面最直接的 5~6 条消息，格式：`- **[MM-DD HH:MM | 来源]** 精炼摘要 → **【利好/利空：对应板块】**（是否已在盘面兑现）`。
+### 📰 二、 核心政策与产业催化电报（动态 6~12 条，有实质催化尽数收录）
+- 新消息格式：`- **🆕 [新催化 | MM-DD HH:MM | 来源]** 精炼摘要 → **【利好/利空：对应板块】**（盘面兑现度）`
+- 往日延续消息格式：`- **🔁 [延续·首见MM-DD | MM-DD HH:MM | 来源]** 事件简述 → **今日增量/盘面反应**：新进展或今日资金承接/兑现情况（【对应板块】）`。
 
 ### 🧭 三、 关键点位与交易预案
-- 给出上证指数、创业板指下一交易日关键支撑/压力位及成交额观察阈值（不超过 4 行要点）。
+- 给出上证指数、创业板指下一交易日关键支撑/压力位及量能观察阈值（3~4 条清爽短句）。
 
 ---
 以下为实时采集的当日 A 股全景数据与快讯池：
@@ -871,6 +899,7 @@ def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str
 {llm_context}"""
 
     content, model_name = _call_model_pool_with_backoff(prompt, models_to_try, api_key, _validate_cn_output)
+    content = polish_ai_markdown(content)
     return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 注：A股红涨(🔴)绿跌(🟢)，仅供投研参考，不构成投资建议。*"
 
 
@@ -958,6 +987,16 @@ def main() -> int:
 
     data_tables_md, llm_context = build_cn_data_markdown(now_bj)
     ai_analysis_md = call_cn_llm_analysis(bj_date_str, phase_tag, llm_context)
+    try:
+        NewsHistoryTracker().record_report_news(
+            ai_analysis_md,
+            _LAST_CN_RAW_NEWS,
+            session_date,
+            market="cn",
+            edition="cn_close",
+        )
+    except Exception as exc:
+        logger.warning("NewsHistoryTracker CN save warning: %s", exc)
 
     header_md = (
         f"# 🇨🇳 A股{'收盘日报' if not is_intraday_preview else '盘中预览日报'}（{bj_date_str}）\n\n"
