@@ -36,6 +36,16 @@ import yfinance as yf
 
 from src.config import get_config, setup_env
 from src.notification_sender.email_sender import EmailSender
+from report_ux import (
+    NewsHistoryTracker,
+    READABLE_STYLE_RULES,
+    install_readable_email_css,
+    polish_ai_markdown,
+)
+
+install_readable_email_css()
+_LAST_WK_CN_RAW: List[str] = []
+_LAST_WK_US_RAW: List[str] = []
 
 setup_env()
 if os.getenv("GITHUB_ACTIONS") != "true" and os.getenv("USE_PROXY", "false").lower() == "true":
@@ -515,8 +525,12 @@ def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
 
     news_sections: List[str] = []
     seen_lines = set()
+    news_tracker = NewsHistoryTracker()
+    cur_bj_date = now_bj.date()
+    cn_raw_acc: List[str] = []
+    us_raw_acc: List[str] = []
 
-    def _add_bucket(title: str, items: List[str]) -> None:
+    def _add_bucket(title: str, items: List[str], mkt: str) -> None:
         clean_items: List[str] = []
         for it in items:
             key = re.sub(r"^-\s*\[[^\]]+\]\s*", "", it)[:30]
@@ -524,22 +538,38 @@ def build_weekend_markdown_and_context(now_bj: dt.datetime) -> Tuple[str, str]:
                 seen_lines.add(key)
                 clean_items.append(it)
         if clean_items:
-            news_sections.append(f"### {title}\n" + "\n".join(clean_items))
+            if mkt == "cn":
+                cn_raw_acc.extend(clean_items)
+            else:
+                us_raw_acc.extend(clean_items)
+            annotated = news_tracker.annotate_news_lines(clean_items, cur_bj_date, markets=(mkt,))
+            news_sections.append(f"### {title}\n" + "\n".join(annotated))
 
-    _add_bucket("国内与全球周末 7x24 电报", sina_weekend)
-    _add_bucket("国内部委政策与监管周末要闻", cn_policy_rss)
-    _add_bucket("A股周末券商策略与热门题材", cn_sector_rss)
-    _add_bucket("华尔街宏观、美联储与地缘要闻", us_macro_rss)
-    _add_bucket("美股半导体周末情报", us_semi_rss)
-    _add_bucket("黄金与金矿周末情报", us_gold_rss)
-    _add_bucket("本周重磅财经日历线索", us_cal_rss)
+    _add_bucket("国内与全球周末 7x24 电报", sina_weekend, "cn")
+    _add_bucket("国内部委政策与监管周末要闻", cn_policy_rss, "cn")
+    _add_bucket("A股周末券商策略与热门题材", cn_sector_rss, "cn")
+    _add_bucket("华尔街宏观、美联储与地缘要闻", us_macro_rss, "us")
+    _add_bucket("美股半导体周末情报", us_semi_rss, "us")
+    _add_bucket("黄金与金矿周末情报", us_gold_rss, "us")
+    _add_bucket("本周重磅财经日历线索", us_cal_rss, "us")
 
     yf_direct_news: List[str] = []
     for _, _, q in bench_rows:
         yf_direct_news.extend(q.get("news") or [])
-    _add_bucket("核心标的 Yahoo 直连资讯", yf_direct_news[:12])
+    _add_bucket("核心标的 Yahoo 直连资讯", yf_direct_news[:16], "us")
 
-    llm_context = f"{data_tables_md}\n\n## 周末多源采集新闻池（带时间与来源）\n\n" + "\n\n".join(news_sections)
+    global _LAST_WK_CN_RAW, _LAST_WK_US_RAW
+    _LAST_WK_CN_RAW = cn_raw_acc
+    _LAST_WK_US_RAW = us_raw_acc
+
+    recent_mem_md = news_tracker.build_recent_memory_markdown(cur_bj_date, markets=("cn", "us"), max_days=7, max_items=26)
+    mem_block = f"\n\n{recent_mem_md}" if recent_mem_md else ""
+
+    llm_context = (
+        f"{data_tables_md}{mem_block}\n\n"
+        "## 周末多源采集新闻池（带时间与来源；若标有 [🔁 往日已报·首见MM-DD] 代表上周日报已出现过）\n\n"
+        + "\n\n".join(news_sections)
+    )
     return data_tables_md, llm_context
 
 
@@ -555,31 +585,36 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
-    prompt = f"""你是横跨 A 股与华尔街美股的首席策略师。当前是北京时间 **{bj_date_str} 周一早上**。请基于下方真实数据与新闻池，撰写一份**高密度、手机30秒可读完核心结论、正文总字数严格控制在 1,500 ~ 2,100 中文字**的《周一早报》。
+    prompt = f"""你是横跨 A 股与华尔街美股的首席策略师。当前是北京时间 **{bj_date_str} 周一早上**。请基于下方真实数据与新闻池，撰写一份**层次分明、易读高密度、正文总字数控制在 1,600 ~ 2,600 中文字**的《周一早报》。
 
 **铁律**：
 1. **严禁把休市旧价当早盘行情**：若表一标明“待开盘/休市旧价”，必须如实说明期货尚未开盘，只依据新闻和上周五水位定调，绝不虚构“周一早盘大涨”。
 2. **新闻必带出处时间**：重大地缘/政策新闻必须标注 `[时间 | 来源]`；遇争议/单一来源消息须标明“待确认”。
 3. **拒绝废话复读**：开门见山给干货。
+{READABLE_STYLE_RULES}
+5. **周末新催化 vs 上周旧闻发酵打标（数量放宽不漏重点）**：
+   - 周末全新突发事件标 **`🆕 [周末新催化 | 时间 | 来源]`**；
+   - 若标有 `[🔁 往日已报·首见MM-DD]` 或命中【近7日重点事件记忆库】中的上周事件：无周末新增进展的纯旧闻直接剔除；若周末有重磅升级/回应，标 **`🔁 [延续·首见MM-DD | 周末跟进时间 | 来源]`** 并点明 **`→ 周末增量：...`**（严禁编造库外首见日）。
 
 请严格按以下 Markdown 结构输出：
 
 ### ⚡ 30秒一屏决策卡
 - **周末最大增量**：（1~2句话提炼最影响今日开盘的中美大事件）
-- **早盘风向**：（基于真实周一早盘期货或周末事件给出 Risk-On/Off 定调与开局评分 `0~100`）
+- **早盘风向**：（基于真实周一早盘期货或周末事件给出 Risk-On/Off 定调与开局评分 0~100）
 - **今日 A 股盯盘风口**：（点名 2~3 个最可能领涨的板块 + 1 个避雷方向）
-- **美股周初关注**：（`QQQ` / 半导体 `SOXL·SOXS` / 金矿 `GDXU·GDXD` 一句话定调）
+- **美股周初关注**：（`QQQ` / 半导体 `SOXL`·`SOXS` / 金矿 `GDXU`·`GDXD` 一句话定调）
 
-### 🇨🇳 一、 国内周末政策与今日 A 股开盘催化
-- 精选 **4~5 条**周末国内重磅政策/产业消息（带 `[时间 | 来源]` + `【利好/利空板块】`），并用 2 句话总结 09:30 开盘重点观察方向。
+### 🇨🇳 一、 国内周末政策与今日 A 股开盘催化（动态 5~9 条，有实质催化尽数收录）
+- 按新旧打标格式列出周末国内政策/产业重磅消息（带 `🆕`/`🔁`、`[时间 | 来源]` + `【利好/利空板块】`）；
+- 最后用 1~2 条独立短要点总结 09:30 开盘重点观察方向。
 
 ### 🇺🇸 二、 海外宏观与美股核心标的（QQQ · 半导体 · 金矿）周末情报
-- **宏观与新板块线索**：简评美联储/关税/地缘与是否有新美股板块获周末催化（2~3条，带来源）。
-- **半导体（`SOXX`/`SOXL`/`SOXS`）**：汇总芯片权重股周末核心新闻，结合早盘期货定调周初节奏。
-- **黄金金矿（`GC=F`/`GDXU`/`GDXD`） & `QQQ`**：结合【第三节：CFTC 官方期货未平仓量与机构筹码（COT）】里黄金与纳指总持仓(OI)增减及对冲基金净多空动向，简要点出周初多空逻辑与锚点。
+- **宏观与新板块线索（动态 3~6 条）**：按 `🆕`/`🔁` 格式拆解美联储/关税/地缘及美股新板块周末催化；
+- **半导体（`SOXX` / `SOXL` / `SOXS`）**：用 2~3 条缩进二级子项汇总芯片权重股周末核心消息与周初节奏（拒绝分号长段）；
+- **黄金金矿（`GC=F` / `GDXU` / `GDXD`） & `QQQ`**：结合【第三节：CFTC 官方期货未平仓量与机构筹码（COT）】的总持仓增减与对冲基金净多空动向，分两条短句点出黄金与纳指周初锚点。
 
 ### 📅 三、 本周中美重磅日历与波动雷区
-- 按时间顺序列出本周最需警惕的 **3~5 个**宏观数据、会议、财报或休市节点。
+- 按时间顺序列出本周最需警惕的 **3~6 个**宏观数据、会议、财报或休市节点。
 
 ---
 以下为实时抓取的跨资产数据与周末新闻池：
@@ -689,6 +724,7 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
                 content = _call_one(model_name, req_timeout)
                 ok_q, reason = _validate_wk_output(content)
                 if ok_q:
+                    content = polish_ai_markdown(content)
                     return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研参考，不构成投资建议。*"
                 logger.warning("Quality gate rejected %s (Round %d): %s", model_name, r_no, reason)
                 last_err = RuntimeError(f"Quality gate rejected {model_name}: {reason}")
@@ -706,6 +742,7 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
                 content = _call_one(model_name, 65)
                 ok_q, reason = _validate_wk_output(content)
                 if (ok_q or attempt == 2) and content:
+                    content = polish_ai_markdown(content)
                     return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研参考，不构成投资建议。*"
                 logger.warning("Quality gate warning on fallback %s: %s", model_name, reason)
             except Exception as exc:
@@ -780,6 +817,16 @@ def main() -> int:
     logger.info("Starting 周一早间周末要闻早报 (%s)...", bj_date_str)
     data_tables_md, llm_context = build_weekend_markdown_and_context(now_bj)
     ai_analysis_md = call_weekend_llm_analysis(bj_date_str, llm_context)
+    try:
+        wk_tracker = NewsHistoryTracker()
+        if "### 🇺🇸" in ai_analysis_md:
+            cn_part, us_part = ai_analysis_md.split("### 🇺🇸", 1)
+            wk_tracker.record_report_news(cn_part, _LAST_WK_CN_RAW, now_bj.date(), market="cn", edition="weekend")
+            wk_tracker.record_report_news("### 🇺🇸" + us_part, _LAST_WK_US_RAW, now_bj.date(), market="us", edition="weekend")
+        else:
+            wk_tracker.record_report_news(ai_analysis_md, _LAST_WK_US_RAW + _LAST_WK_CN_RAW, now_bj.date(), market="us", edition="weekend")
+    except Exception as exc:
+        logger.warning("NewsHistoryTracker weekend save warning: %s", exc)
 
     header_md = (
         f"# 🗞️ 周一早报：周末全球与A/美股要闻总览（{bj_date_str}）\n\n"
