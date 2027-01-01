@@ -40,6 +40,15 @@ import yfinance as yf
 
 from src.config import get_config, setup_env
 from src.notification_sender.email_sender import EmailSender
+from report_ux import (
+    NewsHistoryTracker,
+    READABLE_STYLE_RULES,
+    install_readable_email_css,
+    polish_ai_markdown,
+)
+
+install_readable_email_css()
+_LAST_US_RAW_NEWS: List[str] = []
 
 setup_env()
 if os.getenv("GITHUB_ACTIONS") != "true" and os.getenv("USE_PROXY", "false").lower() == "true":
@@ -1775,13 +1784,25 @@ def build_data_markdown(edition: str, session_date: dt.date, now_ny: dt.datetime
                     yf_lines.append(f"- [{tag}] {t}")
     if yf_lines:
         news_digest_lines.append("### 核心个股直连快讯")
-        news_digest_lines.extend(yf_lines[:14])
+        news_digest_lines.extend(yf_lines[:18])
+
+    global _LAST_US_RAW_NEWS
+    _LAST_US_RAW_NEWS = list(news_digest_lines)
+
+    news_tracker = NewsHistoryTracker()
+    annotated_news_lines = news_tracker.annotate_news_lines(news_digest_lines[:60], session_date, markets=("us",))
+    recent_news_mem_md = news_tracker.build_recent_memory_markdown(session_date, markets=("us",), max_days=7, max_items=24)
+    mem_block = f"\n\n{recent_news_mem_md}" if recent_news_mem_md else ""
 
     pre_block = ""
     if edition == "postmarket" and premarket_digest:
         pre_block = f"\n\n## 昨晚盘前日报核心预案存档（供收盘诚实对比：做对 vs 打脸复盘）\n{premarket_digest}"
 
-    llm_context = f"{data_tables_md}{pre_block}\n\n## 实时采集新闻池（已过滤 >36h 旧闻并标注来源）\n" + "\n".join(news_digest_lines[:48])
+    llm_context = (
+        f"{data_tables_md}{pre_block}{mem_block}\n\n"
+        "## 实时采集新闻池（已过滤 >36h 旧闻；若标有 [🔁 往日已报·首见MM-DD] 代表前几日日报已出现过）\n"
+        + "\n".join(annotated_news_lines)
+    )
     return data_tables_md, llm_context
 
 
@@ -1797,59 +1818,82 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
-    common_rules = """**写作铁律（必须严格执行）**：
-1. **极度精炼**：正文总字数严格控制在 **1,500 ~ 2,100 中文字**，手机 30 秒能扫完核心决策！严禁空泛套话、严禁在不同章节反复复制同一段止损位或“震荡绞肉期”提示。
-2. **数值 100% 真实**：所有价格、涨跌幅、VIX、ATR 止损位必须严格匹配下方数据表，严禁编造或写反代码（如 XLE 不能漏字母）。
-3. **新闻必须溯源**：引用重大地缘/政策/业绩事件时，**必须附上 `[时间 | 来源]`**；若仅单一非权威小源报道或与主流通讯社矛盾，必须标明“待权威确认”，切忌把未经证实的标题当既定事实。"""
+    common_rules = f"""**写作铁律（必须严格执行）**：
+1. **精炼高密度**：正文总字数控制在 **1,600 ~ 2,600 中文字**，手机扫读零负担！严禁空泛套话、严禁在不同章节反复复制同一段止损位或“震荡绞肉期”提示。
+2. **数值 100% 真实**：所有价格、涨跌幅、VIX、ATR 止损位必须严格匹配下方数据表，严禁编造或写反代码（如 `XLE` 不能漏字母）。
+3. **新闻必须溯源**：引用重大地缘/政策/业绩事件时，**必须附上 `[时间 | 来源]`**；若仅单一非权威小源报道或与主流通讯社矛盾，必须标明“待权威确认”，切忌把未经证实的标题当既定事实。
+{READABLE_STYLE_RULES}
+5. **新旧新闻智能识别与动态条数**：
+   - 核心催化要闻**不卡死 5~6 条**，凡有实质催化的尽数收录（**动态 6~12 条**，清淡日不硬凑，重磅日不遗漏；若 `≥8` 条可分 **【宏观与板块】** 与 **【核心标的】** 两组）。
+   - 全新突发事件标 **`🆕 [新催化 | MM-DD HH:MM ET | 来源]`**；
+   - 若新闻池标有 `[🔁 往日已报·首见MM-DD]` 或命中下方【近7日重点事件记忆库】中的往日事件：纯炒冷饭无新信息的直接剔除；若有新进展、连跌/连涨延续或明显盘面计价反应（如利空脱敏/利好兑现），必须标 **`🔁 [延续·首见MM-DD | MM-DD HH:MM ET | 来源]`** 并在句末点明 **`→ 今日增量/反应：...`**（严禁凭空编造库外首见日期）。"""
 
     if edition == "premarket":
-        role_desc = f"你是华尔街资深美股板块轮动与杠杆 ETF 策略师。当前是美东 **{date_str} 盘前**，请基于下方数据撰写精炼高密度的《美股盘前日报》。"
+        role_desc = f"你是华尔街资深美股板块轮动与杠杆 ETF 策略师。当前是美东 **{date_str} 盘前**，请基于下方数据撰写层次分明、易读高密度的《美股盘前日报》。"
         sections_req = f"""{common_rules}
 
 请严格按以下 Markdown 结构输出：
 
 ### ⚡ 30秒一屏决策卡
 - **盘前定调**：（1句话概括期货/美债/美元/VIX 与 Risk-On/Off 态度）
-- **核心倾向评分（0~100）**：`QQQ` __分（多/空/震荡） ｜ `半导体` __分（`SOXL`/`SOXS`/观望） ｜ `金矿` __分（`GDXU`/`GDXD`/观望）
+- **核心倾向评分（0~100）**：`QQQ` __分（多/空/震荡） ｜ 半导体 __分（`SOXL`/`SOXS`/观望） ｜ 金矿 __分（`GDXU`/`GDXD`/观望）
 - **今日新资金风口**：（点名盘前最值得盯的 1~2 个异动领涨板块 + 1句话催化）
 - **开盘铁律**：（1句话给出今天最核心的观察触发位或止损线）
 
 ### 🧭 一、 新板块资金异动雷达
-- 回答：**盘前是否有新板块获资金关注？** 重点拆解领涨 Top 2~3 与领跌板块的资金流向逻辑与对应新闻催化（不超过 4 条要点）。
+- 回答：**盘前是否有新板块获资金关注？** 重点拆解领涨 Top 2~3 与领跌板块的资金流向逻辑与对应新闻催化（用 3~4 条短要点，每条不超 2 句，拒绝分号长段）。
 
 ### 🔬 二、 半导体（SOXX / SOXL / SOXS）与金矿（GDXU / GDXD）开盘预案
-- **半导体**：结合 `SOXX` 十大权重盘前加权风向，点名领涨/领跌核心权重股，给出 `SOXL`/`SOXS` 开盘触发条件与止损参考（3行以内）。
-- **金矿**：结合期金 `GC=F`、美元/美债与 `NEM/AEM/WPM`，给出 `GDXU`/`GDXD` 开盘关键观察位（2行以内）。
-- **纳指 `QQQ`**：给出今日核心支撑/压力位（1行）。
+- **半导体（`SOXX` / `SOXL` / `SOXS`）**
+  - **盘前风向与权重**：点名十大权重盘前加权涨跌及领涨/领跌核心股（附催化出处）；
+  - **开盘触发与防守**：给出 `SOXL` / `SOXS` 开盘触发条件与关键防守位。
+- **金矿（`GDX` / `GDXU` / `GDXD`）**
+  - **期金与龙头共振**：结合期金 `GC=F`、美元/美债与 `NEM` / `AEM` / `WPM` 盘前表现；
+  - **开盘观察锚点**：给出 `GDXU` / `GDXD` 关键观察位。
+- **纳指 `QQQ`**：1句话给出今日核心支撑与压力位。
 
-### 📰 三、 盘前重磅催化新闻精粹（精选 5~6 条）
-- 格式：`- **[MM-DD HH:MM ET | 来源]** 中文精要 → 映射 `代码``。"""
+### 📰 三、 盘前重磅催化新闻精粹（动态 6~12 条，有实质催化尽数收录）
+- 新事件格式：`- **🆕 [新催化 | MM-DD HH:MM ET | 来源]** 中文精要 → 映射 `代码``
+- 往日延续事件格式：`- **🔁 [延续·首见MM-DD | MM-DD HH:MM ET | 来源]** 事件简述 → **今日增量/反应**：新进展或盘前计价反应（映射 `代码`）`。"""
     else:
-        role_desc = f"你是华尔街资深美股板块轮动与杠杆 ETF 策略师。当前是美东 **{date_str} 盘后 2 小时（18:00 ET）**，请基于下方完整盘中+盘后数据撰写精炼高密度的《美股收盘日报》。"
+        role_desc = f"你是华尔街资深美股板块轮动与杠杆 ETF 策略师。当前是美东 **{date_str} 盘后 2 小时（18:00 ET）**，请基于下方完整盘中+盘后数据撰写层次分明、易读高密度的《美股收盘日报》。"
         sections_req = f"""{common_rules}
 
 请严格按以下 Markdown 结构输出：
 
 ### ⚡ 30秒一屏决策卡
-- **全场定调 & 盘后警报**：（1句话总结盘中主线 + 明确指出 16:00 后盘后有无 >0.5% 显著异动）
-- **核心结论**：`QQQ`（支撑/压力） ｜ `SOXL/SOXS`（状态+底线） ｜ `GDXU/GDXD`（状态+底线）各用极简短语一行带过
-- **新资金风口**：（点名出现 `🔥放量抢筹` / `📈连续吸筹` / `🛡️逆势避险` 的 1~2 个新板块及真伪判断）
+- **全场定调 & 盘后警报**：（1句话总结盘中主线 + 明确指出 16:00 后盘后有无 ≥0.5% 显著异动及真伪）
+- **核心结论**：`QQQ`（支撑/压力） ｜ `SOXL`/`SOXS`（状态+底层及3X映射底线） ｜ `GDXU`/`GDXD`（状态+底层及3X映射底线）
+- **新资金风口**：（点名出现放量抢筹/连续吸筹/逆势避险的 1~2 个新板块及量比真伪判断）
 - **纪律一句话**：（结合 VIX/期限比与 3X 磨损灯给出明日仓位纪律，后文不再重复粘贴）
 
 ### 🔄 一、 盘前预案验真 & 盘中资金大搬家
-- **盘前策略复盘（做对 vs 打脸）**：对照下方【昨晚盘前日报核心预案存档】与今日真实收盘结果，直白点评哪些预判对了、哪些被打脸反转（如盘前看空但盘中低开高走反转），指出反转关键信号；若无盘前存档则简评今日开盘→收盘的日内节奏转折。
-- **新资金板块雷达**：基于 19 大板块异动榜与新闻，拆解资金真流入的 2 个最强板块（是一日游还是新主线？）以及资金流出的最弱板块。
+- **盘前策略复盘（做对 vs 打脸）**
+  - **做对验证**：直白点评昨晚盘前预案哪些判断与触发位兑现；
+  - **打脸反转**：指出哪些盘前看好的方向日内反转及核心转折信号（若无盘前存档则简评开盘→收盘节奏转折）。
+- **新资金板块雷达**
+  - **最强流入拆解**：拆解资金流入前 2 的板块（附新闻出处与量比，定性是一日游还是新主线）；
+  - **最弱流出警示**：点名放量流出的领跌板块及原因。
 
 ### 🔬 二、 半导体（SOXX/SOXL/SOXS）、金矿（GDXU/GDXD）与 QQQ 复盘
-- **半导体**：简要点评领涨/领跌权重股、盘后加权异动与明日 `SOXX` 多空分水岭（不重复贴 ATR 表格里的止损数字，只提核心关键位）。
-- **金矿**：复盘期金 `GC=F` 与 `GDX/NEM/AEM/WPM`（重点高亮盘后异动股如 `NEM`）及次日观察位。
-- **纳指 `QQQ`**：1 句话给出次日支撑/阻力分水岭。
+- **半导体（`SOXX` / `SOXL` / `SOXS`）**
+  - **指数与均线**：`SOXX` 量价表现与 MA5/MA20 得失；
+  - **权重股拆解**：点名领涨/领跌核心权重股及背后催化（遇多只个股用短句切分，勿堆砌分号长段）；
+  - **盘后与次日锚点**：十大权重盘后加权映射 `SOXL`/`SOXS` 表现 + 明日多空分水岭。
+- **金矿（`GDX` / `GDXU` / `GDXD`）**
+  - **期金与日内表现**：期金 `GC=F`、美元/利率与 `GDX` 及三大权重（`WPM`/`AEM`/`NEM`）日内共振；
+  - **盘后验真与次日锚点**：交叉核验母基金与龙头盘后真伪（识破清淡挂单失真）+ 次日支撑/阻力位。
+- **纳指 `QQQ`**：1~2 句给出收盘位置与次日核心支撑/阻力分水岭。
 
 ### ⏱️ 三、 昨夜未盯盘 5m 买点、期权持仓墙 & 情绪温度计速评
-- 用 **4~5 句话**高度浓缩点评：（1）黑匣子捕捉到的真/假买点规律（不逐字复述表格）；（2）结合【第八节：期权未平仓墙 & 价仓四象限】，点出 `QQQ`/`SOXX`/`GDX` 的 Put/Call Wall 真实防线以及今日属于“增仓真趋势”还是“减仓虚动作”；（3）结合期权温度计（`VIX`、`VIX/VIX3M`、`Put/Call`、`DIX`）给出短线赔率结论。
+- **5m 黑匣子复盘**：高度浓缩点评捕捉到的真/假买点胜率与日内微观规律（不逐字复述表格）；
+- **期权持仓墙 & 价仓四象限**：结合第八节期权表，点出 `QQQ` / `SOXX` / `GDX` / `NVDA` 的 Put/Call Wall 真实防线，并定性属于“增仓真趋势”还是“减仓出清”；
+- **恐慌与暗池温度计**：结合 VIX、期限结构、Put/Call 与 DIX 暗池买盘给出明日短线赔率倾向。
 
-### 📰 四、 当日核心催化新闻精粹（精选 5~6 条）
-- 格式：`- **[MM-DD HH:MM ET | 来源]** 中文精要 → 映射 `代码``。"""
+### 📰 四、 当日核心催化新闻精粹（动态 6~12 条，有实质催化尽数收录）
+- 若收录 `≥8` 条，请用 `**【宏观与板块风口】**` 与 `**【核心标的催化】**` 分两组呈现；
+- 新事件格式：`- **🆕 [新催化 | MM-DD HH:MM ET | 来源]** 中文精要 → 映射 `代码``
+- 往日延续事件格式：`- **🔁 [延续·首见MM-DD | MM-DD HH:MM ET | 来源]** 事件简述 → **今日增量/反应**：点明今日新变化或市场是否已脱敏计价（映射 `代码`）`。"""
 
     prompt = f"{role_desc}\n\n{sections_req}\n\n---\n以下为实时抓取的市场数据与新闻池：\n\n{llm_context}"
 
@@ -1956,6 +2000,7 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
                 content = _call_one(model_name, req_timeout)
                 ok_q, reason = _validate_us_output(content)
                 if ok_q:
+                    content = polish_ai_markdown(content)
                     return (
                         content
                         + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研辅助，3倍杠杆工具存在高波动损耗风险，不构成投资建议。*"
@@ -1976,6 +2021,7 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
                 content = _call_one(model_name, 65)
                 ok_q, reason = _validate_us_output(content)
                 if (ok_q or attempt == 2) and content:
+                    content = polish_ai_markdown(content)
                     return (
                         content
                         + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研辅助，3倍杠杆工具存在高波动损耗风险，不构成投资建议。*"
@@ -2076,6 +2122,16 @@ def main() -> int:
     logger.info("Starting %s (%s)...", edition_cn, ny_date_str)
     data_tables_md, llm_context = build_data_markdown(args.edition, session_date, now_ny)
     ai_analysis_md = call_llm_analysis(args.edition, ny_date_str, llm_context)
+    try:
+        NewsHistoryTracker().record_report_news(
+            ai_analysis_md,
+            _LAST_US_RAW_NEWS,
+            session_date,
+            market="us",
+            edition=args.edition,
+        )
+    except Exception as exc:
+        logger.warning("NewsHistoryTracker save warning: %s", exc)
 
     header_md = (
         f"# {edition_icon} 美股{edition_cn}（{ny_date_str}）\n\n"
