@@ -550,8 +550,8 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
     cfg = get_config()
-    primary_model = cfg.litellm_model or "gemini/gemini-4-helium"
-    fallbacks = list(cfg.litellm_fallback_models or ["gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"])
+    primary_model = cfg.litellm_model or "vertex_ai/gemini-helium"
+    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
@@ -595,33 +595,76 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
             return False, "missing required markdown sections"
         return True, "ok"
 
+    def _load_vertex_auth() -> Tuple[Optional[str], str, Optional[str]]:
+        import json as _json
+
+        raw = (os.getenv("VERTEX_CREDENTIALS_JSON") or "").strip()
+        if not raw:
+            for cand in (
+                os.getenv("VERTEX_CREDENTIALS_PATH"),
+                os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+                ".vertex_sa.json",
+                str(Path(__file__).resolve().parent / ".vertex_sa.json"),
+            ):
+                if cand and Path(cand).is_file():
+                    try:
+                        raw = Path(cand).read_text(encoding="utf-8").strip()
+                        break
+                    except Exception:
+                        pass
+        if not raw:
+            return None, "global", None
+        try:
+            sa = _json.loads(raw)
+            proj = sa.get("project_id") or os.getenv("VERTEXAI_PROJECT")
+            loc = (os.getenv("VERTEXAI_LOCATION") or "global").strip() or "global"
+            return proj, loc, _json.dumps(sa)
+        except Exception as exc:
+            logger.warning("Invalid Vertex AI service account JSON: %s", exc)
+            return None, "global", None
+
     deepseek_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
     deepseek_model = (os.getenv("DEEPSEEK_MODEL") or "deepseek/deepseek-flash").strip()
+    v_proj, v_loc, v_creds = _load_vertex_auth()
 
-    strong_models = [m for m in models_to_try if "lite" not in m.lower()]
-    lite_models = [m for m in models_to_try if "lite" in m.lower()]
+    filtered_models = [m for m in models_to_try if (not m.startswith("vertex_ai/")) or bool(v_creds)]
+    if not filtered_models:
+        filtered_models = ["gemini/gemini-4-helium", "gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"]
+
+    strong_models = [m for m in filtered_models if "lite" not in m.lower()]
+    lite_models = [m for m in filtered_models if "lite" in m.lower()]
     if deepseek_key and deepseek_model not in strong_models:
         strong_models.insert(min(2, len(strong_models)), deepseek_model)
+
+    def _call_one(model_name: str, req_timeout: int) -> str:
+        kw: Dict[str, Any] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "timeout": req_timeout,
+        }
+        if model_name.startswith("vertex_ai/"):
+            kw["vertex_project"] = v_proj
+            kw["vertex_location"] = v_loc
+            kw["vertex_credentials"] = v_creds
+        elif model_name.startswith("deepseek/"):
+            kw["api_key"] = deepseek_key
+        else:
+            kw["api_key"] = api_key
+        resp = litellm.completion(**kw)
+        return (resp.choices[0].message.content or "").strip()
 
     litellm.drop_params = True
     last_err: Optional[Exception] = None
 
-    # 2 轮强模型池阶梯退避（Round 1 间隔 10s -> 冷却 25s -> Round 2 间隔 15s）
+    # 2 轮强模型池阶梯退避（支持 Vertex AI 迎新赠金通道 / AI Studio / DeepSeek 混排兜底）
     for r_no, step_sleep, req_timeout in [(1, 10, 75), (2, 15, 85)]:
         if r_no == 2:
             logger.info("Round 1 strong-model pool exhausted; cooling down 25s before Round 2 retry...")
             time.sleep(25)
         for idx_m, model_name in enumerate(strong_models):
-            key_for_model = deepseek_key if model_name.startswith("deepseek/") else api_key
             try:
                 logger.info("Calling strong LLM [Round %d/2]: %s ...", r_no, model_name)
-                resp = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_key=key_for_model,
-                    timeout=req_timeout,
-                )
-                content = (resp.choices[0].message.content or "").strip()
+                content = _call_one(model_name, req_timeout)
                 ok_q, reason = _validate_wk_output(content)
                 if ok_q:
                     return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研参考，不构成投资建议。*"
@@ -638,13 +681,7 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
         for attempt in range(1, 3):
             try:
                 logger.info("Calling fallback lite LLM: %s (attempt %d/2)...", model_name, attempt)
-                resp = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_key=api_key,
-                    timeout=65,
-                )
-                content = (resp.choices[0].message.content or "").strip()
+                content = _call_one(model_name, 65)
                 ok_q, reason = _validate_wk_output(content)
                 if (ok_q or attempt == 2) and content:
                     return content + f"\n\n---\n*🤖 分析生成模型：`{model_name}` ｜ 免责声明：仅供投研参考，不构成投资建议。*"
