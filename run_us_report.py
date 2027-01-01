@@ -1813,8 +1813,16 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
     cfg = get_config()
-    primary_model = cfg.litellm_model or "vertex_ai/gemini-4-carbon"
-    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-helium", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
+    if edition == "postmarket":
+        primary_model = (os.getenv("LITELLM_MODEL_POSTMARKET") or cfg.litellm_model or "vertex_ai/gemini-4-neon").strip()
+    else:
+        primary_model = (os.getenv("LITELLM_MODEL_PREMARKET") or cfg.litellm_model or "vertex_ai/gemini-helium").strip()
+    default_fb = (
+        ["vertex_ai/gemini-helium", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"]
+        if edition == "postmarket"
+        else ["vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-4-neon", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"]
+    )
+    fallbacks = list(cfg.litellm_fallback_models or default_fb)
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
@@ -1958,7 +1966,14 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
             kw["vertex_project"] = v_proj
             kw["vertex_location"] = v_loc
             kw["vertex_credentials"] = v_creds
-            effort = (os.getenv("LLM_REASONING_EFFORT") or "").strip().lower()
+            effort = (
+                os.getenv("LLM_REASONING_EFFORT_POSTMARKET")
+                if edition == "postmarket"
+                else os.getenv("LLM_REASONING_EFFORT_PREMARKET")
+            )
+            if effort is None:
+                effort = os.getenv("LLM_REASONING_EFFORT") or ""
+            effort = effort.strip().lower()
             if effort in ("low", "medium", "high") and any(k in model_name for k in ("carbon", "neon", "helium", "hydrogen")):
                 kw["reasoning_effort"] = effort
         elif model_name.startswith("deepseek/"):
