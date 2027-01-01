@@ -21,6 +21,9 @@ concurrency:
   group: us-stock-premarket
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   report:
     runs-on: ubuntu-latest
@@ -116,7 +119,8 @@ jobs:
           pip install -r dsa/requirements.txt
           python -c "import litellm" || pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0"
           python -c "import google.auth" || pip install google-auth
-          cp custom/run_us_report.py dsa/run_us_report.py
+          cp custom/*.py dsa/
+          [ -f custom/news_history.json ] && cp custom/news_history.json dsa/news_history.json || true
 
       - name: 生成并推送盘前日报
         if: steps.dedup.outputs.skip != 'true'
@@ -150,6 +154,22 @@ jobs:
             EXTRA_ARGS="$EXTRA_ARGS --allow-duplicate"
           fi
           python run_us_report.py --edition premarket $EXTRA_ARGS
+
+      - name: 保存跨日新闻记忆库 (news_history.json)
+        if: steps.dedup.outputs.skip != 'true'
+        run: |
+          if [ -f dsa/news_history.json ]; then
+            cp dsa/news_history.json custom/news_history.json
+            cd custom
+            if ! git diff --quiet news_history.json 2>/dev/null || [ -n "$(git status --porcelain news_history.json)" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add news_history.json
+              git commit -m "[skip ci] chore(data): update rolling news_history.json" || true
+              git pull --rebase origin main || true
+              git push origin HEAD:main || true
+            fi
+          fi
 
       - name: 归档报告产物
         uses: actions/upload-artifact@v6
