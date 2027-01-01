@@ -637,10 +637,11 @@ def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
         strong_models.insert(min(2, len(strong_models)), deepseek_model)
 
     def _call_one(model_name: str, req_timeout: int) -> str:
+        eff_timeout = max(req_timeout, 180) if "carbon" in model_name else (max(req_timeout, 120) if "neon" in model_name else req_timeout)
         kw: Dict[str, Any] = {
             "model": model_name,
             "messages": [{"role": "user", "content": prompt}],
-            "timeout": req_timeout,
+            "timeout": eff_timeout,
         }
         if model_name.startswith("vertex_ai/"):
             kw["vertex_project"] = v_proj
