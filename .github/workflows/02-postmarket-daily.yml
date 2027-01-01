@@ -119,7 +119,8 @@ jobs:
           pip install -r dsa/requirements.txt
           python -c "import litellm" || pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0"
           python -c "import google.auth" || pip install google-auth
-          cp custom/run_us_report.py dsa/run_us_report.py
+          cp custom/*.py dsa/
+          [ -f custom/news_history.json ] && cp custom/news_history.json dsa/news_history.json || true
           [ -f custom/oi_history.json ] && cp custom/oi_history.json dsa/oi_history.json || true
 
       - name: 生成并推送收盘日报
@@ -155,19 +156,19 @@ jobs:
           fi
           python run_us_report.py --edition postmarket $EXTRA_ARGS
 
-      - name: 保存期权未平仓历史快照 (oi_history.json)
+      - name: 保存期权与新闻历史快照 (oi_history.json & news_history.json)
         if: steps.dedup.outputs.skip != 'true'
         run: |
-          if [ -f dsa/oi_history.json ]; then
-            cp dsa/oi_history.json custom/oi_history.json
-            cd custom
-            if ! git diff --quiet oi_history.json 2>/dev/null || [ -n "$(git status --porcelain oi_history.json)" ]; then
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git add oi_history.json
-              git commit -m "[skip ci] chore(data): update daily options OI snapshot" || true
-              git push origin HEAD:main || true
-            fi
+          [ -f dsa/oi_history.json ] && cp dsa/oi_history.json custom/oi_history.json || true
+          [ -f dsa/news_history.json ] && cp dsa/news_history.json custom/news_history.json || true
+          cd custom
+          git add -A oi_history.json news_history.json 2>/dev/null || true
+          if ! git diff --cached --quiet 2>/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "[skip ci] chore(data): update daily OI & news history snapshots" || true
+            git pull --rebase origin main || true
+            git push origin HEAD:main || true
           fi
 
       - name: 归档报告产物
