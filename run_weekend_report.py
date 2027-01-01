@@ -580,8 +580,8 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 def call_weekend_llm_analysis(bj_date_str: str, llm_context: str) -> str:
     cfg = get_config()
-    primary_model = cfg.litellm_model or "vertex_ai/gemini-4-carbon"
-    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-helium", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
+    primary_model = cfg.litellm_model or "vertex_ai/gemini-helium"
+    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-4-neon", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
