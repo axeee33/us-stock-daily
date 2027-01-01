@@ -1,0 +1,856 @@
+{
+  "version": 1,
+  "updated_at": "2027-01-01T06:20:12Z",
+  "items": [
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_postmarket_20261228",
+      "source_tag": "12-29 06:05 ET | GuruFocus.com",
+      "summary": "SK 海力士加速推进 AI 内存生产并实现 20% 效率提升，加剧存储芯片赛道竞争格局",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SK"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_postmarket_20261228",
+      "source_tag": "12-28 11:05 ET | Yahoo Finance",
+      "summary": "伊拉克 1200 万桶/日产量重组及地缘局势扰动，推动资金加速流入传统能源板块",
+      "raw_titles": [],
+      "tickers": [
+        "XLE"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_premarket_20261228",
+      "source_tag": "12-28 22:52 ET | Stocktwits",
+      "summary": "市场传闻台积电（`TSM`）拟针对先进制程提价最高 10%，并对超额 HPC（高性能计算）订单加收附加费，芯片设计厂商成本压力上升",
+      "raw_titles": [],
+      "tickers": [
+        "AMD",
+        "HPC",
+        "NVDA",
+        "TSM"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_postmarket_20261228",
+      "source_tag": "12-28 10:07 ET | Yahoo Finance",
+      "summary": "市场担忧 AI 泡沫阶段性回调，机构资金加速向必选消费等防御性 ETF 转移以锁定年终收益",
+      "raw_titles": [],
+      "tickers": [
+        "XLP"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_premarket_20261228",
+      "source_tag": "12-28 23:06 ET | CNBC",
+      "summary": "美元指数（`DX-Y.NYB`）冲高至 106.41，令贵金属持续承压，COMEX 黄金（`GC=F`）下探 3605 美元关口，金矿股普遍遭遇抛盘",
+      "raw_titles": [],
+      "tickers": [
+        "CNBC",
+        "COMEX",
+        "DX",
+        "GC",
+        "GDX",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_postmarket_20261228",
+      "source_tag": "12-28 16:42 ET | Investor's Business Daily",
+      "summary": "美光科技因中国长鑫存储（CXMT）自五角大楼限制名单移除而下挫，引发行业竞争担忧",
+      "raw_titles": [],
+      "tickers": [
+        "CXMT",
+        "MU",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_premarket_20261228",
+      "source_tag": "12-28 16:42 ET | Investor's Business Daily",
+      "summary": "美光科技（`MU`）盘前下挫超 4.5%，主因美国国防部将中国存储芯片厂商长鑫存储（CXMT）从黑名单中移除，市场担忧传统 DRAM 及 HBM 领域价格竞争将进一步激化",
+      "raw_titles": [],
+      "tickers": [
+        "CXMT",
+        "DRAM",
+        "HBM",
+        "MU",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_postmarket_20261228",
+      "source_tag": "12-28 17:46 ET | Nasdaq",
+      "summary": "美军对古巴相关军事动作进一步加剧地缘紧张，避险情绪升温导致加密资产与高估值科技股集体承压",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT",
+        "QQQ"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-28",
+      "last_date": "2026-12-28",
+      "edition": "us_premarket_20261228",
+      "source_tag": "12-28 11:00 ET | Benzinga",
+      "summary": "随着高估值科技股集体回调，机构资金在周一交易中显著转向必选消费品（`XLP`），防御性标的跑赢大盘超额收益明显",
+      "raw_titles": [],
+      "tickers": [
+        "XLP",
+        "XLV"
+      ]
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "cn_close_20261229",
+      "source_tag": "12-29 18:58 | 新浪7x24",
+      "summary": "*ST利源股票连续16个交易日低于1元，触及交易类强制退市风险警示",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "cn_close_20261229",
+      "source_tag": "12-29 18:48 | 新浪7x24",
+      "summary": "两部门发文加快循环经济升级，深入挖掘“城市矿产”资源，强化废旧动力电池回收",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "cn_close_20261229",
+      "source_tag": "12-29 18:45 | 新浪7x24",
+      "summary": "发改委、财政部印发《关于2027年实施大规模设备更新和消费品以旧换新政策的通知》，超长期特别国债予以支持",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "cn_close_20261229",
+      "source_tag": "12-29 18:28 | 新浪7x24",
+      "summary": "国资委配合证监会健全中央企业常态化稳市机制，指导央企加大回购增持与市值管理",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "cn_close_20261229",
+      "source_tag": "12-29 09:59 | 大河财立方",
+      "summary": "近期超50家支付机构遭黑客AI攻击，银行明年拟加大安全支出",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-29 07:03 ET | StockTitan",
+      "summary": "10年期美债收益率持续运行于 5.0% 警戒线之上（现报 5.02%），长端利率刚性压制成长股估值溢价，主要指数期货全面承压",
+      "raw_titles": [],
+      "tickers": [
+        "QQQ",
+        "TLT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 10:08 ET | Barron's",
+      "summary": "五角大楼放松对长鑫存储（CXMT）的限制预期，美光科技面临新一轮中国竞争威胁，成为芯片板块领跌导火索",
+      "raw_titles": [],
+      "tickers": [
+        "CXMT",
+        "MU",
+        "SOXL",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-29 05:43 ET | Reuters",
+      "summary": "国际期金于 3600 美元上方维稳，多空双方在晚间美联储重要政策纪要出炉前普遍维持防御性观望姿态",
+      "raw_titles": [],
+      "tickers": [
+        "GC",
+        "GDX",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-28 11:05 ET | Yahoo Finance",
+      "summary": "机构拆解伊拉克中长期 1200 万桶/日战略重构事件，供给再平衡预期驱动大宗配置资金逐步向传统上游油气巨头倾斜",
+      "raw_titles": [],
+      "tickers": [
+        "XLE"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-29 05:23 ET | CryptoRank",
+      "summary": "比特币现货 ETF 近三日吸金超 4.49 亿美元，但现货币价在高位面临明显滞涨阻力，资金短线呈现风险偏好衰竭迹象",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 16:47 ET | TipRanks",
+      "summary": "特朗普芯片决策引发 AI 增长担忧，拖累百度及中概股走弱（单一源，政策细节待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "AMD",
+        "KWEB"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 16:39 ET | Yahoo Finance",
+      "summary": "瑞穗将 Bloom Energy 置于英伟达与美光之上列为 2027 年首选股，加深资金对传统AI半导体估值拥挤度的审视",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "NVDA",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-29 07:35 ET | GuruFocus.com",
+      "summary": "研调机构 TrendForce 发出产业预警，预计 NAND 闪存价格或面临 8% 下行压力，加剧存储器产业链短线承压风险",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "NAND",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 14:42 ET | Reuters",
+      "summary": "美元走强叠加交易员等待美联储会议纪要，现货与期金承压下跌；另有部分媒体（Yahoo Finance 11:21 ET / Invezz 16:30 ET）将金价及纳指下跌部分归因于“古巴空袭”，但路透当日两篇报道均未提及，待权威确认",
+      "raw_titles": [],
+      "tickers": [
+        "GC",
+        "GDX",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "premarket",
+      "source_tag": "12-29 07:33 ET | Barron's",
+      "summary": "美光科技面临外部竞争格局变动疑虑，五角大楼对海外存储竞品限制条款的动态调整引发市场情绪分歧",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SOXL"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 10:57 ET | JournalArta",
+      "summary": "美国对墨西哥天然气管道出口创 7.6 Bcf/d 纪录，同期另称 `XLE` 高配石油受伊拉克石油协议催化（垂直小源，协议影响待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "XLE"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-29",
+      "last_date": "2026-12-29",
+      "edition": "postmarket",
+      "source_tag": "12-29 16:23 ET | Reuters",
+      "summary": "美股收跌，AI交易担忧与美债收益率飙升引发谨慎情绪（注：`Stocks Down Under` 16:24 ET 另指440亿美元美债标售疲软施压，但未见通讯社同步复述，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "QQQ",
+        "SPY",
+        "TLT"
+      ]
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 13:46 | 新浪网",
+      "summary": "AI驱动攻击事件密集催化，网络安全板块掀涨停潮，奇安信、中国长城等近20股涨停",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 14:28 | 东方财富",
+      "summary": "“以旧换新”补贴新政落地，恩捷股份涨停领衔电池板块走高",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 10:09 | 大河财立方",
+      "summary": "“国补”新规刺激厨卫电器板块，万和电气涨停",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 15:03 | 新浪7x24",
+      "summary": "今年以来公募分红达1906.77亿元（债基1207.40亿元占63.32%，538只权益基金分红积极性提升）",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 15:00 | 新浪7x24",
+      "summary": "国内商品期货收盘，液化石油气跌4.62%、甲醇跌4.01%、聚丙烯跌3.63%、塑料跌3.35%、上海原油跌3.10%",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "cn_close",
+      "source_tag": "12-30 14:55 | 新浪7x24",
+      "summary": "港股次新股遭解禁潮冲击，卧安机器人午后跌55.5%、MiniMax挫近20%，智谱等下月亦迎解禁",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 13:39 ET | Barron's",
+      "summary": "SK 海力士与 ASML 达成协议令美光竞争承压，另 `[12-30 17:33 ET | TheStreet]` 提示 2027 年定价隐忧",
+      "raw_titles": [],
+      "tickers": [
+        "ASML",
+        "MU",
+        "SK",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 06:05 ET | Barron's",
+      "summary": "分析指受“黄仁勋动荡”影响，谷歌与AMD有望在2027年抢占英伟达份额，解释盘前`AMD`大幅跑赢`NVDA`的资金逻辑",
+      "raw_titles": [],
+      "tickers": [
+        "AMD",
+        "NVDA",
+        "SOXL"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 09:58 ET | Barron's",
+      "summary": "报道指英伟达管理层风波（Huang Turmoil）或令谷歌与 AMD 在 2027 年显著受益，加剧板块分化",
+      "raw_titles": [],
+      "tickers": [
+        "AMD",
+        "NVDA",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 07:59 ET | Yahoo Finance",
+      "summary": "据报道博通而非英伟达正为甲骨文157亿美元AI芯片订单提供融资（属转引报告，待权威确认），催化资金偏好转向ASIC链",
+      "raw_titles": [],
+      "tickers": [
+        "AVGO",
+        "NVDA"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 13:16 ET | BigGo Finance",
+      "summary": "晨星下调 Datadog 评级并警示 AI 代理或侵蚀软件定价权，应用端内部分歧升温",
+      "raw_titles": [],
+      "tickers": [
+        "IGV"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 07:48 ET | Opening Bell Daily",
+      "summary": "标题称美光随存储股下跌4.5%（与盘前实时数据`MU` +0.93%严重背离，待权威确认，疑似混入前日走势）；但`[12-30 06:31 ET | Barron's]`同步警示SK海力士与ASML合作加剧美光中期竞争压力",
+      "raw_titles": [],
+      "tickers": [
+        "MU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 01:58 ET | Invezz",
+      "summary": "比特币现货ETF短期录得4.37亿美元净流入支撑币价守稳4.9万美元上方，但`[12-29 10:51 ET | Benzinga]`提示`IBIT`全年仍净流出74亿美元，短多长空分歧显著",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 03:26 ET | Stocktwits",
+      "summary": "称华为披露2026年营收创1500亿美元纪录并将扩大投入，对美国芯片龙头构成2027年替代挑战（单一社媒聚合源，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "INTC",
+        "KWEB",
+        "NVDA"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 16:40 ET | Coinpedia",
+      "summary": "称贝莱德 IBIT 年内净卖出超 20 亿美元，与此前 `[12-29 10:51 ET | Benzinga]` 74 亿美元流出报道口径矛盾（待权威确认），放大波动",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 10:30 ET | BNN Bloomberg",
+      "summary": "美联储纪要公布前股债观望拉锯，午后抛压令美股 ETF 集体转跌（`[12-30 13:09 ET | MT Newswires]`）",
+      "raw_titles": [],
+      "tickers": [
+        "BNN",
+        "MT",
+        "QQQ",
+        "SPY",
+        "TLT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "postmarket",
+      "source_tag": "12-30 15:03 ET | Reuters",
+      "summary": "美联储鹰派倾向叠加美元走强，黄金跌至五周低位",
+      "raw_titles": [],
+      "tickers": [
+        "GC",
+        "GDXD",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-30",
+      "last_date": "2026-12-30",
+      "edition": "premarket",
+      "source_tag": "12-30 07:45 ET | Reuters",
+      "summary": "芯片股修复带动纳指与标普期货企稳，市场日内焦点全面锁定美联储会议纪要释放的利率路径信号",
+      "raw_titles": [],
+      "tickers": [
+        "QQQ",
+        "SOXX",
+        "TNX"
+      ]
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 15:01 | 新浪7x24",
+      "summary": "化工商品全线走强，液化石油气连续涨7.41%、瓶片涨6.02%、PTA涨6.01%、对二甲苯涨5.65%、短纤涨5.08%",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 15:15 | 新浪7x24",
+      "summary": "国债期货全线收跌，30年期主力跌0.59%、10年期跌0.21%、5年期跌0.13%、2年期跌0.05%",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 14:53 | 新浪7x24",
+      "summary": "尾盘沪深300ETF华泰柏瑞（510300）近10分钟放量成交40.04亿元，全天成交158.26亿元、收涨0.97%",
+      "raw_titles": [],
+      "tickers": [
+        "510300"
+      ]
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 15:16 | 新浪7x24",
+      "summary": "特朗普签署《联网汽车安全法案》禁止中国汽车进入美国市场，中方表示强烈不满并坚决反对",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 15:01 | 新浪7x24",
+      "summary": "美国铜关税引爆逼空，商品期货收盘国际铜连续涨8.35%、沪铜连续涨8.18%，伦敦铜价一度大涨9%（据15:00印度空调股快讯）",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "cn",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "cn_close",
+      "source_tag": "12-31 15:11 | 新浪7x24",
+      "summary": "财政部、水利部印发《水利基础设施资产管理暂行办法》，规范水利资产管理、保障国家水安全",
+      "raw_titles": [],
+      "tickers": []
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-31 02:18 ET | TradingView",
+      "summary": "Atlassian 股价迈向连续第二年下跌之际，CEO 斥资170万美元逢低增持，释放软件板块局部估值修复信号",
+      "raw_titles": [],
+      "tickers": [
+        "IGV"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 14:39 ET | Seeking Alpha",
+      "summary": "`Barron's` 同日印证美光科技创2015年以来最长9连跌，回购提振效应消退（另 `13:51 ET | TIKR` 单一源称 SK海力士再订70亿美元ASML设备压制供需逻辑，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SOXX",
+        "TIKR"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 16:20 ET | TIKR",
+      "summary": "传博通拟向甲骨文提供最高157亿美元贷款支持 OpenAI 芯片，引发市场对其 OpenAI 敞口风险担忧（单一媒体源，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "AVGO",
+        "NVDA",
+        "TIKR"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 14:06 ET | TipRanks",
+      "summary": "传特朗普签署针对中国汽车的 15 年美国禁令（单一非权威源，待权威确认），但中概板块利空出尽呈逆势抗跌",
+      "raw_titles": [],
+      "tickers": [
+        "KWEB",
+        "QQQ"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 17:14 ET | Nasdaq",
+      "summary": "加密货币年末涨势哑火，比特币回落跌破5万美元关口，与 `IBIT` 盘中收红形成显著背离",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 11:15 ET | Nasdaq",
+      "summary": "尽管半导体破位下行，ETF 资金监测显示抄底资金仍在逆势流入 3 倍做多半导体及台积电相关标的",
+      "raw_titles": [],
+      "tickers": [
+        "SOXL",
+        "TSM"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 12:54 ET | Bloomberg",
+      "summary": "战争与加息预期夹击下黄金创2013年来最差年度表现（对比 `12-31 12:10 ET | Kitco` 转引摩根大通看多2027年金价至4,500美元）",
+      "raw_titles": [],
+      "tickers": [
+        "GC",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-30 03:26 ET | Stocktwits",
+      "summary": "报道称华为今年销售额创1500亿美元新高并计划加大2027年投入，加剧市场对美股芯片巨头在华竞争压力的担忧（单一社媒源，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "INTC",
+        "MU",
+        "NVDA",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 10:18 ET | Seeking Alpha",
+      "summary": "比特币抗量子升级早期草案出炉提升网络安全性预期，支撑现货比特币 ETF 逆大盘吸筹收涨",
+      "raw_titles": [],
+      "tickers": [
+        "IBIT"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 16:49 ET | Yahoo Finance",
+      "summary": "油价飙升、铜关税冲击叠加 10Y 美债利率冲上 5.2%，美股三大指数在 2026 收官日集体下挫",
+      "raw_titles": [],
+      "tickers": [
+        "QQQ",
+        "SPY",
+        "TLT",
+        "XLE"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 16:49 ET | Nasdaq",
+      "summary": "油价飙升与铜关税消息震动华尔街，美股三大指数在2026年收官日全线走低（另 `12-31 12:16 ET | Around Prague` 称系伊朗担忧推升油价与收益率，单一小源，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "SPY",
+        "TLT",
+        "XLE"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 14:06 ET | TipRanks",
+      "summary": "特朗普签署对中国汽车15年禁令，但比亚迪与蔚来股价反应平淡、中概互联整体逆势收红",
+      "raw_titles": [],
+      "tickers": [
+        "KWEB",
+        "QQQ"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-31 07:33 ET | Barron's",
+      "summary": "美光回购光环褪色、正走向2015年以来最长连跌纪录，但 `MarketWatch` `[12-31 07:30 ET]` 指出华尔街仍押注其2027年重拾动能，短期情绪与远期预期撕裂",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SOXS",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "postmarket",
+      "source_tag": "12-31 13:03 ET | Barron's",
+      "summary": "美光科技回购热度消退，股价遭遇 2015 年以来首次“九连跌”并领跌芯片权重",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SOXS",
+        "SOXX"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-31 06:08 ET | Reuters",
+      "summary": "美联储紧缩及加息前景令黄金创2013年以来最差年度表现（`Bloomberg` `12-31 06:45 ET` 与 `CNBC` `12-30 23:02 ET` 均印证），压制金矿估值中枢",
+      "raw_titles": [],
+      "tickers": [
+        "CNBC",
+        "GC",
+        "GDXD",
+        "GDXU"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-31 07:06 ET | TIKR",
+      "summary": "警告称苹果库存升至创纪录的145亿美元，内存买家或存在提前备货风险（单一非权威源，待权威确认）",
+      "raw_titles": [],
+      "tickers": [
+        "MU",
+        "SOXL",
+        "TIKR"
+      ]
+    },
+    {
+      "market": "us",
+      "first_date": "2026-12-31",
+      "last_date": "2026-12-31",
+      "edition": "premarket",
+      "source_tag": "12-31 06:07 ET | GuruFocus.com",
+      "summary": "转引 Evercore 展望报告称标普500指数2027年有望大涨18%至8,800点，英伟达或领跑新一轮行情（二次转引，原报告口径待核验）",
+      "raw_titles": [],
+      "tickers": [
+        "NVDA",
+        "QQQ",
+        "SPY"
+      ]
+    }
+  ]
+}
