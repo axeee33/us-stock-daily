@@ -704,45 +704,84 @@ def _validate_cn_output(content: str) -> Tuple[bool, str]:
     return True, "ok"
 
 
+def _load_vertex_auth() -> Tuple[Optional[str], str, Optional[str]]:
+    """加载 Vertex AI 服务账号 JSON 凭据（支持 VERTEX_CREDENTIALS_JSON、路径或本地 .vertex_sa.json），用于消耗 Google Cloud 迎新赠金"""
+    import json as _json
+
+    raw = (os.getenv("VERTEX_CREDENTIALS_JSON") or "").strip()
+    if not raw:
+        for cand in (
+            os.getenv("VERTEX_CREDENTIALS_PATH"),
+            os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+            ".vertex_sa.json",
+            str(Path(__file__).resolve().parent / ".vertex_sa.json"),
+        ):
+            if cand and Path(cand).is_file():
+                try:
+                    raw = Path(cand).read_text(encoding="utf-8").strip()
+                    break
+                except Exception:
+                    pass
+    if not raw:
+        return None, "global", None
+    try:
+        sa = _json.loads(raw)
+        proj = sa.get("project_id") or os.getenv("VERTEXAI_PROJECT")
+        loc = (os.getenv("VERTEXAI_LOCATION") or "global").strip() or "global"
+        return proj, loc, _json.dumps(sa)
+    except Exception as exc:
+        logger.warning("Invalid Vertex AI service account JSON: %s", exc)
+        return None, "global", None
+
+
 def _call_model_pool_with_backoff(
     prompt: str,
     models_to_try: List[str],
     gemini_api_key: Optional[str],
     validator: Any,
 ) -> Tuple[str, str]:
-    """2轮阶梯退避强模型池重试（Round 1: 10s 间隔 -> 冷却 25s -> Round 2: 15s 间隔），彻底失败后才降级 lite，并支持自动接入 DEEPSEEK_API_KEY 跨厂强兜底"""
+    """2轮阶梯退避强模型池重试（支持 Vertex AI 迎新赠金通道 / AI Studio / DeepSeek 无缝混排与自动兜底）"""
     deepseek_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
     deepseek_model = (os.getenv("DEEPSEEK_MODEL") or "deepseek/deepseek-flash").strip()
+    v_proj, v_loc, v_creds = _load_vertex_auth()
 
-    strong_models = [m for m in models_to_try if "lite" not in m.lower()]
-    lite_models = [m for m in models_to_try if "lite" in m.lower()]
+    filtered_models = [m for m in models_to_try if (not m.startswith("vertex_ai/")) or bool(v_creds)]
+    if not filtered_models:
+        filtered_models = ["gemini/gemini-4-helium", "gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"]
+
+    strong_models = [m for m in filtered_models if "lite" not in m.lower()]
+    lite_models = [m for m in filtered_models if "lite" in m.lower()]
     if deepseek_key and deepseek_model not in strong_models:
-        insert_pos = min(2, len(strong_models))
-        strong_models.insert(insert_pos, deepseek_model)
+        strong_models.insert(min(2, len(strong_models)), deepseek_model)
+
+    def _call_one(model_name: str, req_timeout: int) -> str:
+        kw: Dict[str, Any] = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "timeout": req_timeout,
+        }
+        if model_name.startswith("vertex_ai/"):
+            kw["vertex_project"] = v_proj
+            kw["vertex_location"] = v_loc
+            kw["vertex_credentials"] = v_creds
+        elif model_name.startswith("deepseek/"):
+            kw["api_key"] = deepseek_key
+        else:
+            kw["api_key"] = gemini_api_key
+        resp = litellm.completion(**kw)
+        return (resp.choices[0].message.content or "").strip()
 
     litellm.drop_params = True
     last_err: Optional[Exception] = None
 
-    # 2 轮强模型池阶梯退避（宁可多等半分钟跨过 503 尖峰，也不轻易滑落到 flash-lite）
-    round_configs = [
-        (1, 10, 75),  # (round_no, step_sleep_sec, timeout_sec)
-        (2, 15, 85),
-    ]
-    for r_no, step_sleep, req_timeout in round_configs:
+    for r_no, step_sleep, req_timeout in [(1, 10, 75), (2, 15, 85)]:
         if r_no == 2:
             logger.info("Round 1 strong-model pool exhausted; cooling down 25s before Round 2 retry...")
             time.sleep(25)
         for idx_m, model_name in enumerate(strong_models):
-            key_for_model = deepseek_key if model_name.startswith("deepseek/") else gemini_api_key
             try:
                 logger.info("Calling strong LLM [Round %d/2]: %s ...", r_no, model_name)
-                resp = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_key=key_for_model,
-                    timeout=req_timeout,
-                )
-                content = (resp.choices[0].message.content or "").strip()
+                content = _call_one(model_name, req_timeout)
                 ok_q, reason = validator(content)
                 if ok_q:
                     return content, model_name
@@ -754,22 +793,14 @@ def _call_model_pool_with_backoff(
                 if idx_m < len(strong_models) - 1 and _is_retryable_llm_error(exc):
                     time.sleep(step_sleep)
 
-    # 仅在 2 轮强模型全部不可用后，才启用轻量保底模型（确保日报永不断更）
     for model_name in lite_models:
         for attempt in range(1, 3):
             try:
                 logger.info("Calling fallback lite LLM: %s (attempt %d/2)...", model_name, attempt)
-                resp = litellm.completion(
-                    model=model_name,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_key=gemini_api_key,
-                    timeout=65,
-                )
-                content = (resp.choices[0].message.content or "").strip()
+                content = _call_one(model_name, 65)
                 ok_q, reason = validator(content)
-                if ok_q or attempt == 2:
-                    if content:
-                        return content, model_name
+                if (ok_q or attempt == 2) and content:
+                    return content, model_name
                 logger.warning("Quality gate warning on fallback %s: %s", model_name, reason)
             except Exception as exc:
                 logger.warning("Fallback model %s attempt %d failed: %s", model_name, attempt, exc)
@@ -781,8 +812,8 @@ def _call_model_pool_with_backoff(
 
 def call_cn_llm_analysis(date_str: str, phase_tag: str, llm_context: str) -> str:
     cfg = get_config()
-    primary_model = cfg.litellm_model or "gemini/gemini-4-helium"
-    fallbacks = list(cfg.litellm_fallback_models or ["gemini/gemini-4-hydrogen", "gemini/gemini-3.8-flash", "gemini/gemini-3.6-flash", "gemini/gemini-3.5-flash-lite"])
+    primary_model = cfg.litellm_model or "vertex_ai/gemini-helium"
+    fallbacks = list(cfg.litellm_fallback_models or ["vertex_ai/gemini-4-neon", "vertex_ai/gemini-4-hydrogen", "vertex_ai/gemini-3.1-pro-preview", "vertex_ai/gemini-3.5-flash-lite", "gemini/gemini-4-helium"])
     models_to_try = [primary_model] + [m for m in fallbacks if m != primary_model]
     api_key = os.getenv("GEMINI_API_KEY") or cfg.gemini_api_key
 
