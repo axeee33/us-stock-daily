@@ -1907,7 +1907,25 @@ def call_llm_analysis(edition: str, date_str: str, llm_context: str) -> str:
             kw["api_key"] = deepseek_key
         else:
             kw["api_key"] = api_key
+        if model_name.startswith("vertex_ai/"):
+            kw["stream"] = True
+            kw["stream_options"] = {"include_usage": True}
+            stream_resp = litellm.completion(**kw)
+            parts: List[str] = []
+            usage_obj = None
+            for chunk in stream_resp:
+                if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+                    parts.append(chunk.choices[0].delta.content)
+                u = getattr(chunk, "usage", None)
+                if u:
+                    usage_obj = u
+            if usage_obj:
+                logger.info("LLM usage [%s]: %s", model_name, usage_obj)
+            return "".join(parts).strip()
         resp = litellm.completion(**kw)
+        u = getattr(resp, "usage", None)
+        if u:
+            logger.info("LLM usage [%s]: %s", model_name, u)
         return (resp.choices[0].message.content or "").strip()
 
     litellm.drop_params = True
