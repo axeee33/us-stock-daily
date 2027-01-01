@@ -100,6 +100,7 @@ jobs:
           pip install --upgrade pip
           pip install -r dsa/requirements.txt
           python -c "import litellm" || pip install "litellm>=1.80.10,!=1.82.7,!=1.82.8,<1.99.0"
+          python -c "import google.auth" || pip install google-auth
           cp custom/run_cn_report.py dsa/run_cn_report.py
 
       - name: 生成并推送A股收盘日报
@@ -108,14 +109,16 @@ jobs:
         env:
           TZ: Asia/Shanghai
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VERTEX_CREDENTIALS_JSON: ${{ secrets.VERTEX_CREDENTIALS_JSON }}
+          VERTEXAI_LOCATION: ${{ secrets.VERTEXAI_LOCATION || 'global' }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL || 'deepseek/deepseek-flash' }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || 'gemini-4-helium' }}
           GEMINI_MODEL_FALLBACK: ${{ secrets.GEMINI_MODEL_FALLBACK || 'gemini-4-hydrogen' }}
           LITELLM_CONFIG: ./litellm_config.yaml
           LITELLM_CONFIG_YAML: ${{ secrets.LITELLM_CONFIG_YAML }}
-          LITELLM_MODEL: ${{ secrets.LITELLM_MODEL || 'gemini/gemini-4-helium' }}
-          LITELLM_FALLBACK_MODELS: ${{ secrets.LITELLM_FALLBACK_MODELS || 'gemini/gemini-4-hydrogen,gemini/gemini-3.8-flash,gemini/gemini-3.6-flash,gemini/gemini-3.5-flash-lite' }}
+          LITELLM_MODEL: ${{ secrets.LITELLM_MODEL || 'vertex_ai/gemini-helium' }}
+          LITELLM_FALLBACK_MODELS: ${{ secrets.LITELLM_FALLBACK_MODELS || 'vertex_ai/gemini-4-neon,vertex_ai/gemini-4-hydrogen,vertex_ai/gemini-3.1-pro-preview,vertex_ai/gemini-3.5-flash-lite,gemini/gemini-4-helium' }}
           EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
